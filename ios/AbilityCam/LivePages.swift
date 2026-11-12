@@ -52,6 +52,8 @@ struct DiffItem: Equatable {
     let target: DiffTarget
     let above: Bool
     let seconds: Int
+    var startT: Double? = nil
+    var endT: Double? = nil
 
     /// カードの大きな文字の短い言い方（見出し「いつもと違うこと」の下なので「いつもより」は省く。docs/wording-guide.md）
     var shortText: String {
@@ -75,11 +77,222 @@ struct DiffItem: Equatable {
         }
     }
     var isVoice: Bool { target == .voiceOn || target == .metric(.rmsDb) || target == .metric(.f0Hz) }
+
+    /// 同じ比較結果を撮る側とViewerで同じ顔部位・色に対応させる。判定や対象指標は変えない。
+    static func faceHighlights(_ items: [DiffItem]) -> [FaceRegion: [Color]] {
+        var result: [FaceRegion: [Color]] = [:]
+        for item in items {
+            if let region = item.region {
+                let color = Palette.marker(item.target)
+                if result[region]?.contains(color) != true { result[region, default: []].append(color) }
+            }
+        }
+        return result
+    }
 }
 
-/// 「いま」のタブの真ん中（v1.14〜）：状態のカード。顔のイラスト（表情は変えない中立の形）の、違いが出ている部位を指標の色で光らせ、
-/// 声の違いは横に音の波のアイコン。その下に大きな文字で「いつも通りです」か、違いを2つまで（種類の色、続いた秒数を添える）。
-/// 気持ちを表す絵文字・表情は使わない（docs/wording-guide.md）
+/// 登録基準との差を模型・説明文に共通表示する指標。表示専用で、イベント記録は作らない。
+struct FaceMotionItem: Identifiable, Equatable {
+    let region: FaceRegion
+    let metric: Metric?
+    let label: String
+    let value: Double? // z score; nil for the eyes-closed fact detector
+    let color: Color
+    var id: String { "\(region)-\(label)" }
+
+    static func compared(z: [Metric: Double], changes: [DiffItem]) -> [FaceMotionItem] {
+        var result: [FaceMotionItem] = []
+        // Main metrics use DiffEngine's sustained, hysteresis-filtered events.
+        for change in changes where !change.isVoice {
+            guard case .metric(let metric) = change.target, let region = region(for: metric),
+                  let score = z[metric] else { continue }
+            result.append(.init(region: region, metric: metric, label: "\(metric.label)動きがいつもより\(change.above ? "強い" : "弱い")",
+                                value: score, color: metric.color))
+        }
+        // Secondary and geometry metrics intentionally have z values but no DiffEngine event segments.
+        // Reuse the established start threshold for display; do not turn these into saved/logged events.
+        for metric in Metric.groups + Metric.geometry where !changes.contains(where: { $0.target == .metric(metric) }) {
+            guard metric.isFace, let score = z[metric], abs(score) >= DiffCriteria.startZ,
+                  let region = region(for: metric) else { continue }
+            result.append(.init(region: region, metric: metric, label: displayComparison(metric, above: score > 0),
+                                value: score, color: metric.color))
+        }
+        for change in changes where change.target == .eyesClosed {
+            result.append(.init(region: .eyes, metric: nil, label: DiffTarget.eyesClosedLabel, value: nil, color: Palette.marker(.eyesClosed)))
+        }
+        return result
+    }
+
+    private static func region(for metric: Metric) -> FaceRegion? {
+        switch metric {
+        case .browDown, .browEyeGap, .browInnerGap, .browInnerEye, .browInnerGap2: .brows
+        case .eyeSquint, .orbit, .eyeOpen: .eyes
+        case .noseLip: .nose
+        case .mouthSmile, .jawOpen, .mouthTense, .cheekRaise, .mouthCorner: .mouth
+        default: nil
+        }
+    }
+
+    private static func displayComparison(_ metric: Metric, above: Bool) -> String {
+        switch metric {
+        case .browEyeGap: "眉と目の間が普段より\(above ? "広い" : "狭い")"
+        case .browInnerGap, .browInnerGap2: "眉頭の間が普段より\(above ? "広い" : "狭い")"
+        case .browInnerEye: "眉頭と目頭の間が普段より\(above ? "広い" : "狭い")"
+        case .eyeOpen: "目の開きが普段より\(above ? "大きい" : "小さい")"
+        case .mouthCorner: "口角の高さが普段より\(above ? "高い" : "低い")"
+        default: "\(metric.label)動きが普段より\(above ? "強い" : "弱い")"
+        }
+    }
+}
+
+/// iPhoneとViewerで共通の現在動作表示。時刻は解析フレームの撮影時刻。
+struct FaceMotionSummary: View {
+    let faceAvailable: Bool
+    let baselineAvailable: Bool
+    let captureMs: Int64?
+    let motions: [FaceMotionItem]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(baselineAvailable ? "普段との差" : "現在の顔の形").font(.caption.weight(.semibold))
+                Spacer()
+                Text(captureMs.map(Self.clock) ?? "時刻未取得").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if !faceAvailable {
+                Text("顔を取得できません").font(.caption).foregroundStyle(.secondary)
+            } else if !baselineAvailable {
+                Text("模型に現在の顔形状を表示中。普段との差は未判定です。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if motions.isEmpty {
+                Text("表示基準を超える差は検出されていません").font(.caption).foregroundStyle(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(minimum: 0), alignment: .leading), GridItem(.flexible(minimum: 0), alignment: .leading)],
+                          alignment: .leading, spacing: 3) {
+                    ForEach(Array(motions.prefix(4))) { motion in
+                        HStack(alignment: .top, spacing: 4) {
+                            Circle().fill(motion.color).frame(width: 7, height: 7).padding(.top, 3)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(motion.region.label)：\(motion.label)")
+                                    .foregroundStyle(motion.color).lineLimit(2).minimumScaleFactor(0.72)
+                                if let value = motion.value {
+                                    Text(String(format: "z %+.2f", value)).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .font(.caption2)
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .topLeading)
+                    }
+                }
+                if motions.count > 4 {
+                    Text("ほか\(motions.count - 4)件は変化ログに表示")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if !baselineAvailable { Text("普段との差は未判定（基準線未読込）").font(.caption2).foregroundStyle(.secondary) }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.blue.opacity(0.25), lineWidth: 1))
+        .foregroundStyle(ContentView.navy)
+    }
+
+    private static func clock(_ milliseconds: Int64) -> String {
+        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: Double(milliseconds) / 1000))
+    }
+}
+
+/// 顔模型で選んだ部位の読み取り専用説明。比較値・方向は既存の解析状態だけを表示する。
+struct FaceRegionDetail: View {
+    let region: FaceRegion
+    let faceAvailable: Bool
+    let baselineAvailable: Bool
+    let currentValues: [Metric: Double]
+    let baselineMeans: [Metric: Double]
+    let zValues: [Metric: Double]
+    let changes: [DiffItem]
+    let motions: [FaceMotionItem]
+    let onClose: () -> Void
+
+    private var metrics: [Metric] {
+        switch region {
+        case .brows: [.browDown, .browEyeGap, .browInnerGap, .browInnerEye, .browInnerGap2]
+        case .eyes: [.eyeSquint, .orbit, .eyeOpen]
+        case .nose: [.noseLip]
+        case .mouth: [.mouthSmile, .jawOpen, .mouthTense, .cheekRaise, .mouthCorner]
+        }
+    }
+    private var regionChanges: [DiffItem] { changes.filter { $0.region == region } }
+    private var regionMotions: [FaceMotionItem] { motions.filter { $0.region == region && $0.metric?.isMain == false } }
+    private var availableMetrics: [Metric] { metrics.filter { currentValues[$0] != nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("顔の部位：\(region.label)").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(action: onClose) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("部位の説明を閉じる")
+            }
+            if !faceAvailable {
+                Text("顔を取得できません。動きと比較値は表示しません。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                if !regionMotions.isEmpty {
+                    ForEach(regionMotions) { motion in
+                        Text("\(motion.region.label)：\(motion.label)" + (motion.value.map { "（z \(String(format: "%+.2f", $0))）" } ?? ""))
+                            .font(.caption.weight(.medium)).foregroundStyle(motion.color)
+                    }
+                }
+                if !baselineAvailable {
+                    Text("基準線未読込：普段との差は未判定です。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if regionChanges.isEmpty {
+                    Text("比較結果：この部位の変化は検出されていません。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(regionChanges.enumerated()), id: \.offset) { _, item in
+                        Text("検出された動き：\(item.shortText)（\(item.seconds)秒）")
+                            .font(.caption.weight(.medium)).foregroundStyle(Palette.marker(item.target))
+                    }
+                }
+                if availableMetrics.isEmpty {
+                    Text("この部位の数値は取得できていません。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(availableMetrics, id: \.self) { metric in
+                        HStack(spacing: 5) {
+                            Text(metric.label).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("現在 \(metric.valueText(currentValues[metric]!))")
+                                .monospacedDigit()
+                            if baselineAvailable, let mean = baselineMeans[metric] {
+                                Text("・基準 \(metric.valueText(mean))")
+                                    .foregroundStyle(.secondary).monospacedDigit()
+                            }
+                            if baselineAvailable, let z = zValues[metric] {
+                                Text("・z \(String(format: "%+.2f", z))")
+                                    .foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                        .font(.caption2)
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.22), lineWidth: 1))
+        .foregroundStyle(ContentView.navy)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// 旧「いま」画面の状態カード（現行画面では使用しない）。顔の差分を部位の色で示す。
+/// 顔・声の取得状況は ContentView の LiveObservationPanel で扱う。
 struct NowCard: View {
     @ObservedObject var model: AnalysisModel
     /// 映像の小さな窓の場所と幅：窓が上の角なら絵を、下の角なら文字を、窓の反対側へ寄せて重ならないようにする
@@ -121,11 +334,14 @@ struct NowCard: View {
 
     private var collecting: Bool { model.comparing == nil && model.baselineSec != nil }
 
-    /// 光らせる部位：最初に出ている違いの色（普段を記録している間・いつも通りのときは光らせない）
-    private var highlights: [FaceRegion: Color] {
-        var h: [FaceRegion: Color] = [:]
-        for d in model.diffItems { if let r = d.region, h[r] == nil { h[r] = Palette.marker(d.target) } }
-        return h
+    /// 光らせる部位：比較結果に対応する指標色
+    private var highlights: [FaceRegion: [Color]] {
+        guard model.defaultBaselineID != nil, model.comparing == .saved else { return [:] }
+        var result = DiffItem.faceHighlights(model.diffItems)
+        for item in FaceMotionItem.compared(z: model.meterZ, changes: model.diffItems) where result[item.region]?.contains(item.color) != true {
+            result[item.region, default: []].append(item.color)
+        }
+        return result
     }
     private var voiceItems: [DiffItem] { model.diffItems.filter(\.isVoice) }
 
@@ -148,7 +364,7 @@ struct NowCard: View {
                         .frame(maxWidth: 260)
                 }
             } else {
-                Text(model.faceReadable ? "いつも通りです" : "声は、いつも通りです")
+                Text(model.faceReadable ? "顔の動きを取得しています" : "顔を捉えられていません")
                     .font(.largeTitle.bold()).foregroundStyle(Palette.face).lineLimit(1).minimumScaleFactor(0.5)
             }
         }
@@ -197,12 +413,18 @@ enum LiveText {
         let face = !model.cameraActive ? "顔：–" : model.faceReadable ? "顔：読めています" : "顔：読めません"
         if model.comparing == .saved {
             let at = model.savedFromMs.map { PersonPickerView.date(Date(timeIntervalSince1970: Double($0) / 1000)) } ?? ""
-            return "\(face)・普段：保存した普段（\(at)）"
+            if let id = model.defaultBaselineID {
+                return "\(face)・普段：本人のデフォルト基準線（ID \(id.prefix(8))・登録 \(at)）"
+            }
+            let source = model.savedBaselineCamera.flatMap { CameraLens(rawValue: $0)?.shortLabel } ?? ""
+            let cameraNote = model.savedBaselineUsesOtherCamera ? "・別カメラ基準（撮影条件差あり）" : ""
+            return "\(face)・普段：保存した普段\(source.isEmpty ? "" : "・\(source)")\(cameraNote)（\(at)）"
         }
         let today: String
         if let sec = model.baselineSec { today = "記録中 \(sec)/\(Int(model.baselineTarget))秒" }
         else if model.baselineReady { today = "記録しました" }
         else { today = "まだありません" }
+        if let reason = model.baselineWait, model.baselineReady { return "\(face)・普段：\(reason)" }
         return "\(face)・普段：\(today)"
     }
 
@@ -229,7 +451,10 @@ struct DataTab: View {
                         ProgressView(value: min(Double(sec), model.baselineTarget), total: model.baselineTarget).tint(Palette.progress)
                     }
                     LiveNotes(model: model)
-                    if !model.missingInSaved.isEmpty {   // v1.15〜
+                    if model.savedBaselineUsesOtherCamera && !model.missingInSaved.isEmpty {
+                        NoteLine(text: "別カメラの保存基準に無い指標は、対応する基準がないため比較しません",
+                                 icon: "info.circle", color: Palette.progress, font: .caption, lines: 3)
+                    } else if !model.missingInSaved.isEmpty {   // v1.15〜
                         NoteLine(text: "保存した普段に無い指標：" + model.missingInSaved.map(\.label).joined(separator: "・")
                                  + (model.missingFilled ? "（今日の普段で比べています。普段を取り直すと保存した普段にも入ります）"
                                                         : "（今日の普段がたまったら比べます。普段を取り直すと保存した普段にも入ります）"),
@@ -247,7 +472,10 @@ struct DataTab: View {
                 section("顔の向き") {
                     Text(headText).font(.callout.weight(.medium)).foregroundStyle(Palette.head)
                 }
-                section("本人の声の似ている度合い（声紋）") { speaker }
+                DisclosureGroup("声の照合（詳細）") {
+                    speaker
+                }
+                .font(.footnote.weight(.semibold)).foregroundStyle(ContentView.navy)
                 section("指標ごとのずれ（帯＝いつもの範囲、点＝今）") {
                     if model.eyesOffYaw {   // v1.16〜
                         NoteLine(text: "顔の向きが普段と違うので、目は比べていません", icon: "info.circle", color: Palette.progress, font: .caption)
@@ -260,7 +488,11 @@ struct DataTab: View {
                 section("数字") { NumbersGrid(model: model) }
             }
             .padding(.vertical, 6)
+            .padding(.horizontal, 12)
         }
+        .scrollContentBackground(.hidden)
+        .background(Color.white.ignoresSafeArea())
+        .foregroundStyle(ContentView.navy)
     }
 
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {

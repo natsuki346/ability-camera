@@ -19,6 +19,16 @@ struct SavedBaseline: Codable, Equatable {
     var pose: [String: BaselineRecord.Stat]?     // 普段の間の顔の向き（yaw_deg・pitch_deg・roll_deg、本人から見て。v1.8〜。比べるのには使わない）
     var voice: SavedVoice?                       // 声の普段（v1.6〜。それより前に保存したものには無い）
     var asym: [String: BaselineRecord.Stat]?     // 左右の差の普段（v1.12〜。判定には使わない）
+    /// Cross-camera reuse is allowed only when the stored normalized coordinate contract is known.
+    /// Missing values are legacy/unknown and remain usable for their original camera only.
+    var faceDirectionVersion: Int? = nil
+    var cameraOrientationVersion: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case metrics, camera, targetS, savedMs, faceBox, pose, voice, asym
+        case faceDirectionVersion = "face_direction_version"
+        case cameraOrientationVersion = "camera_orientation_version"
+    }
 
     var savedDate: Date { Date(timeIntervalSince1970: Double(savedMs) / 1000) }
 }
@@ -52,17 +62,49 @@ struct SavedVoice: Codable, Equatable {
     var spreadWide: Bool { (f0Spread ?? 0) > DiffCriteria.voiceSpreadWarnHz }
 }
 
+/// One person-level expression baseline created only by an explicit setup scan.
+/// Camera is provenance metadata, never a selection key.
+struct DefaultFaceBaseline: Codable, Equatable, Identifiable {
+    let id: String
+    let features: [String: BaselineRecord.Stat]
+    let coordinateVersion: Int
+    let orientationVersion: Int
+    let capturedAtMs: Int64
+    let sourceScanID: String
+    let qualityAnalyzedFrames: Int
+    let qualityFaceDetectedFrames: Int
+    let sourceCamera: String
+    enum CodingKeys: String, CodingKey {
+        case id, features, coordinateVersion = "coordinate_version", orientationVersion = "orientation_version"
+        case capturedAtMs = "captured_at_ms", sourceScanID = "source_scan_id"
+        case qualityAnalyzedFrames = "quality_analyzed_frames", qualityFaceDetectedFrames = "quality_face_detected_frames", sourceCamera = "source_camera"
+    }
+    init(scan: FaceRegistrationScan) {
+        id = scan.id; features = scan.features ?? [:]
+        coordinateVersion = scan.coordinateVersion ?? -1; orientationVersion = scan.orientationVersion ?? -1
+        capturedAtMs = scan.endedAtMs; sourceScanID = scan.id
+        qualityAnalyzedFrames = scan.analyzedFrames; qualityFaceDetectedFrames = scan.faceDetectedFrames
+        sourceCamera = scan.camera
+    }
+    var isCompatible: Bool {
+        coordinateVersion == FaceDirection.version && orientationVersion == CameraManager.orientationVersion &&
+        !features.isEmpty && features.values.contains { !$0.insufficient && $0.mean != nil && $0.std != nil }
+    }
+}
+
 /// 人：名前だけ。この端末の中にだけ保存し、外には送らない（見る側にも、記録にも名前は書かない。記録には id だけ）
 /// 保存した普段はカメラ（広角・超広角・前面）ごとに1つずつ、声の普段はカメラに関係なく1つ（v1.6.1〜）
 struct Person: Codable, Identifiable, Equatable {
     let id: String                               // ランダムな id
     var name: String
     var savedByCamera: [String: SavedBaseline] = [:]   // カメラ（wide / ultra_wide / front）→ 表情の普段
+    var defaultFaceBaseline: DefaultFaceBaseline? = nil
     var voice: SavedVoice?                       // 声の普段（どのカメラでも使う）
     var voicePartial: VoicePartial?              // 途中まで集めた声の普段（v1.7〜。声の普段ができたら消す）
     var voiceRetakePending = false               // 記録していないときに「声の普段を取り直す」を押した：次のセッションで集め直す（v1.9.3〜）
     var speaker: SpeakerEnrollment?              // 声の登録（話者の区別、v1.10〜）。声の特徴の数値と、だれが同意したか。この端末の中だけ（バックアップにも入れない）
     var speakerPartial: SpeakerEnrollPartial?    // 途中まで集めた声の登録（14日で捨てる）
+    var faceScans: [FaceRegistrationScan] = []   // 初期顔スキャンの集計特徴量・取得品質。顔認証には使わない
     var markDetails: MarkDetails?                // 家族の印の詳しい中身の選択肢（v1.13〜。nil なら初めの選択肢）
     var calibration: PersonCalibration?          // その人の動く幅（v1.18〜、試すモードの「いちばん強く・大きく」から）
 
@@ -72,12 +114,33 @@ struct Person: Codable, Identifiable, Equatable {
     var displayName: String { name }
 
     func saved(for camera: String) -> SavedBaseline? { savedByCamera[camera] }
+
+    /// Prefer an exact-camera baseline, including legacy profiles. Only use a different camera's
+    /// baseline when its person-relative normalization and camera-orientation versions are explicit.
+    func savedBaselineSelection(for camera: String, faceDirectionVersion: Int,
+                                cameraOrientationVersion: Int)
+        -> (sourceCamera: String, baseline: SavedBaseline, isCrossCamera: Bool)? {
+        let candidates = savedByCamera.compactMap { key, baseline -> FaceBaselineCameraCompatibility.Candidate? in
+            guard baseline.camera == key else { return nil }
+            return FaceBaselineCameraCompatibility.Candidate(camera: key,
+                faceDirectionVersion: baseline.faceDirectionVersion,
+                cameraOrientationVersion: baseline.cameraOrientationVersion,
+                savedMs: baseline.savedMs)
+        }
+        guard let source = FaceBaselineCameraCompatibility.select(
+            from: candidates, targetCamera: camera,
+            faceDirectionVersion: faceDirectionVersion,
+            cameraOrientationVersion: cameraOrientationVersion),
+              let baseline = savedByCamera[source.camera] else { return nil }
+        return (source.camera, baseline, source.camera != camera)
+    }
+
     var hasSaved: Bool { !savedByCamera.isEmpty }
 
     init(id: String, name: String) { self.id = id; self.name = name }
 
-    enum CodingKeys: String, CodingKey { case id, name, savedByCamera = "saved_by_camera", voice, saved, voicePartial = "voice_partial", voiceRetakePending = "voice_retake_pending"
-        case speaker, speakerPartial = "speaker_partial", markDetails = "mark_details", calibration }
+    enum CodingKeys: String, CodingKey { case id, name, savedByCamera = "saved_by_camera", defaultFaceBaseline = "default_face_baseline", voice, saved, voicePartial = "voice_partial", voiceRetakePending = "voice_retake_pending"
+        case speaker, speakerPartial = "speaker_partial", faceScans = "face_scans", markDetails = "mark_details", calibration }
 
     /// v1.6 までの persons.json（saved が1つ）は、そのカメラの普段として移す。声の普段は人ごとに移す
     init(from decoder: Decoder) throws {
@@ -85,11 +148,13 @@ struct Person: Codable, Identifiable, Equatable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         savedByCamera = try c.decodeIfPresent([String: SavedBaseline].self, forKey: .savedByCamera) ?? [:]
+        defaultFaceBaseline = try c.decodeIfPresent(DefaultFaceBaseline.self, forKey: .defaultFaceBaseline)
         voice = try c.decodeIfPresent(SavedVoice.self, forKey: .voice)
         voicePartial = try c.decodeIfPresent(VoicePartial.self, forKey: .voicePartial)
         voiceRetakePending = try c.decodeIfPresent(Bool.self, forKey: .voiceRetakePending) ?? false
         speaker = try c.decodeIfPresent(SpeakerEnrollment.self, forKey: .speaker)
         speakerPartial = try c.decodeIfPresent(SpeakerEnrollPartial.self, forKey: .speakerPartial)
+        faceScans = try c.decodeIfPresent([FaceRegistrationScan].self, forKey: .faceScans) ?? []
         markDetails = try c.decodeIfPresent(MarkDetails.self, forKey: .markDetails)
         calibration = try c.decodeIfPresent(PersonCalibration.self, forKey: .calibration)
         if var old = try c.decodeIfPresent(SavedBaseline.self, forKey: .saved) {
@@ -104,11 +169,13 @@ struct Person: Codable, Identifiable, Equatable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encode(savedByCamera, forKey: .savedByCamera)
+        try c.encodeIfPresent(defaultFaceBaseline, forKey: .defaultFaceBaseline)
         try c.encodeIfPresent(voice, forKey: .voice)
         try c.encodeIfPresent(voicePartial, forKey: .voicePartial)
         if voiceRetakePending { try c.encode(true, forKey: .voiceRetakePending) }
         try c.encodeIfPresent(speaker, forKey: .speaker)
         try c.encodeIfPresent(speakerPartial, forKey: .speakerPartial)
+        try c.encodeIfPresent(faceScans.isEmpty ? nil : faceScans, forKey: .faceScans)
         try c.encodeIfPresent(markDetails, forKey: .markDetails)
         try c.encodeIfPresent(calibration, forKey: .calibration)
     }
@@ -211,11 +278,18 @@ final class PersonStore: ObservableObject {
     /// v1.20〜：書き出しは裏の低い優先度のキューで（声の特徴の数値が入ると大きくなる。main を止めないように）。順に書くので、最後に頼んだものが残る
     private static let saveQueue = DispatchQueue(label: "persons.save", qos: .utility)
 
-    private func save() {
-        guard !previewOnly, let d = try? JSONEncoder().encode(people) else { return }
+    private func save(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
+        guard !previewOnly else { completion?(false, "プレビュー用プロフィールは保存されません"); return }
+        guard let d = try? JSONEncoder().encode(people) else { completion?(false, "プロフィールをJSONに変換できません"); return }
         Self.saveQueue.async {
-            try? d.write(to: Self.url, options: [.atomic, .completeFileProtection])
-            Self.excludeFromBackup()   // 書き直すと付け直しが要ることがあるので、毎回
+            do {
+                try d.write(to: Self.url, options: [.atomic, .completeFileProtection])
+                Self.excludeFromBackup()   // 書き直すと付け直しが要ることがあるので、毎回
+                if let completion { Task { @MainActor in completion(true, nil) } }
+            } catch {
+                let reason = error.localizedDescription
+                if let completion { Task { @MainActor in completion(false, reason) } }
+            }
         }
     }
 
@@ -259,6 +333,86 @@ final class PersonStore: ObservableObject {
     func setSpeakerPartial(_ id: String, _ p: SpeakerEnrollPartial?) {
         guard let i = people.firstIndex(where: { $0.id == id }), people[i].speakerPartial != p else { return }
         people[i].speakerPartial = p
+        save()
+    }
+
+    /// Add once by stable scan ID; retrying a failed write cannot duplicate a scan.
+    func saveFaceScan(_ id: String, _ scan: FaceRegistrationScan, completion: @escaping @MainActor (Bool, String?) -> Void) {
+        guard let i = people.firstIndex(where: { $0.id == id }) else {
+            completion(false, "対象者プロフィールが見つかりません")
+            return
+        }
+        let previous = people[i].faceScans.first(where: { $0.id == scan.id })
+        people[i].faceScans = FaceRegistrationHistory.upserting(scan, into: people[i].faceScans)
+        save { [weak self] saved, reason in
+            guard let self else { completion(false, reason ?? "プロフィールストアを利用できません"); return }
+            if !saved, let currentIndex = self.people.firstIndex(where: { $0.id == id }),
+               let scanIndex = self.people[currentIndex].faceScans.firstIndex(where: { $0.id == scan.id }) {
+                if let previous { self.people[currentIndex].faceScans[scanIndex] = previous }
+                else { self.people[currentIndex].faceScans.remove(at: scanIndex) }
+            }
+            completion(saved, reason)
+        }
+    }
+
+    /// Setup scan is the only path that creates/replaces this default baseline.
+    func registerDefaultFaceBaseline(_ id: String, scan: FaceRegistrationScan,
+                                     completion: @escaping @MainActor (Bool, String?) -> Void) {
+        guard scan.outcome == .completed, scan.detectionRatio.map({ $0 >= 0.6 }) == true else {
+            completion(false, "顔の取得が十分でないため、デフォルト基準線を登録できません"); return
+        }
+        let baseline = DefaultFaceBaseline(scan: scan)
+        guard baseline.isCompatible else { completion(false, "特徴量または座標・向きの互換性を確認できません"); return }
+        guard let i = people.firstIndex(where: { $0.id == id }) else { completion(false, "対象者プロフィールが見つかりません"); return }
+        let previous = people[i].defaultFaceBaseline
+        people[i].defaultFaceBaseline = baseline
+        save { [weak self] saved, reason in
+            guard let self else { completion(false, reason ?? "プロフィールストアを利用できません"); return }
+            if !saved, let index = self.people.firstIndex(where: { $0.id == id }) { self.people[index].defaultFaceBaseline = previous }
+            completion(saved, reason)
+        }
+    }
+
+    /// Persist the completed scan and its derived default baseline in one profile write.
+    /// A crash must not leave a successful scan history without its baseline registration.
+    func saveFaceRegistration(_ id: String, scan: FaceRegistrationScan,
+                              completion: @escaping @MainActor (Bool, String?) -> Void) {
+        guard let i = people.firstIndex(where: { $0.id == id }) else {
+            completion(false, "対象者プロフィールが見つかりません"); return
+        }
+        let baseline: DefaultFaceBaseline?
+        let baselineFailure: String?
+        if scan.outcome != .completed {
+            baseline = nil; baselineFailure = "スキャンが完了していないため、基準線は登録しませんでした"
+        } else if scan.detectionRatio.map({ $0 >= 0.6 }) != true {
+            baseline = nil; baselineFailure = "顔の取得が十分でないため、デフォルト基準線を登録できません"
+        } else {
+            let candidate = DefaultFaceBaseline(scan: scan)
+            if candidate.isCompatible { baseline = candidate; baselineFailure = nil }
+            else { baseline = nil; baselineFailure = "特徴量または座標・向きの互換性を確認できません" }
+        }
+
+        let previousScans = people[i].faceScans
+        let previousBaseline = people[i].defaultFaceBaseline
+        people[i].faceScans = FaceRegistrationHistory.upserting(scan, into: previousScans)
+        if let baseline { people[i].defaultFaceBaseline = baseline }
+        save { [weak self] saved, reason in
+            guard let self else { completion(false, reason ?? "プロフィールストアを利用できません"); return }
+            guard saved else {
+                if let index = self.people.firstIndex(where: { $0.id == id }) {
+                    self.people[index].faceScans = previousScans
+                    self.people[index].defaultFaceBaseline = previousBaseline
+                }
+                completion(false, "プロフィールを保存できませんでした：\(reason ?? "理由不明")")
+                return
+            }
+            completion(baseline != nil, baselineFailure)
+        }
+    }
+
+    func removeFaceScans(_ id: String) {
+        guard let i = people.firstIndex(where: { $0.id == id }), !people[i].faceScans.isEmpty else { return }
+        people[i].faceScans = []
         save()
     }
 
@@ -406,33 +560,39 @@ struct PersonEditView: View {
     /// 声の登録（話者の区別、v1.10〜。記録に書くだけで、画面には出さない）
     @ViewBuilder private func speakerSection(_ p: Person?) -> some View {
         let target = Int(SpeakerCriteria.enrollTargetS)
+        let role: SpeakerRegistrationRole = store.selectedID == id ? .subject : .caregiver
+        let roleLabel = role == .subject ? "本人" : "介助者"
         Section {
             if store.speakerEnrolling == id {
-                Text("\(p?.displayName ?? "")の声を集めています（\(store.speakerEnrollSec)/\(target)秒）").foregroundStyle(ContentView.navyText)
+                Text("\(roleLabel)・\(p?.displayName ?? "")の声を集めています（\(store.speakerEnrollSec)/\(target)秒）").foregroundStyle(ContentView.navyText)
                 Button("止める") { store.stopSpeakerEnroll() }
             } else if let s = p?.speaker {
+                LabeledContent("登録の用途", value: s.role.map { $0 == .subject ? "本人" : "介助者" } ?? "旧登録・用途未記録")
                 LabeledContent("登録した日時", value: PersonPickerView.date(Date(timeIntervalSince1970: Double(s.savedMs) / 1000)))
+                LabeledContent("特徴の抽出方法", value: s.extractionMethod ?? "旧登録・方法不明")
                 LabeledContent("同意した人", value: s.consentBy)
                 LabeledContent("使った声", value: String(format: "%.0f秒", s.validS))
                 if s.model != SpeakerCriteria.model {
                     Text("前のモデルの登録なので使いません（取り直せます）").foregroundStyle(.secondary)
                 }
-                Button("声の登録を取り直す") { consentName = s.consentBy; askConsent = true }
+                Button("\(roleLabel)の声を登録し直す") { consentName = s.consentBy; askConsent = true }
                 Button("声の登録を消す") { store.setSpeaker(id, nil); store.setSpeakerPartial(id, nil) }
             } else if let part = p?.speakerPartial, part.model == SpeakerCriteria.model {
+                LabeledContent("登録の用途", value: part.role.map { $0 == .subject ? "本人" : "介助者" } ?? "旧登録・用途未記録")
+                LabeledContent("特徴の抽出方法", value: part.extractionMethod ?? "旧登録・方法不明")
                 Text("途中まで集めています（\(Int(part.validS))/\(target)秒）").foregroundStyle(.secondary)
                 Button("続きを集める") { consentName = part.consentBy; askConsent = true }
                 Button("途中の分を消す") { store.setSpeakerPartial(id, nil) }
             } else {
-                Button("声を登録する") { consentName = p?.name ?? ""; askConsent = true }
+                Button("\(roleLabel)の声を登録する") { consentName = p?.name ?? ""; askConsent = true }
             }
             // どちらで集めるか（v1.10.1〜）：集めている間は始めたときのもの、それ以外は今選んでいる人かで
             let collect: SpeakerEnrollCollect? = store.speakerEnrolling == id ? store.speakerEnrollCollect : (store.selectedID == id ? .voiceSelf : .voiced)
             if let c = collect { Text(Self.collectNote(c)).font(.caption).foregroundStyle(.secondary) }
             if let n = speakerNote { Text(n).font(.caption).foregroundStyle(.secondary) }
             if !speakerRecord { Text("設定の「話者の区別を記録する」がオフのあいだは、集めず、記録にも書きません").font(.caption).foregroundStyle(.secondary) }
-        } header: { Text("声の登録（話者の区別・記録に書くだけ）") } footer: {
-            Text("記録しているときに、この人がひとりで話している間に押してください。声が\(target)秒たまると登録します（取り直すときは、たまるまで今の登録を残します）。声の特徴の数値はこの端末の中だけに置き、記録にはだれの声か分けるための似ている度合いだけを書きます。本人確認・認証には使いません")
+        } header: { Text("\(roleLabel)の声の登録（候補表示用）") } footer: {
+            Text("対象者を確認してから、記録中に登録を開始し、止める操作で終了します。声が\(target)秒たまると登録します。録音は保存せず、特徴量はこの端末内に置きます。類似度による候補であり、識別精度や本人確認・認証は実証されていません")
         }
     }
 
@@ -459,6 +619,15 @@ struct PersonEditView: View {
         }
     }
 
+    private func faceScanOutcomeText(_ outcome: FaceRegistrationScan.Outcome) -> String {
+        switch outcome {
+        case .completed: "30秒計測完了"
+        case .incomplete: "未完了"
+        case .interrupted: "取得中断"
+        case .cancelled: "中止"
+        }
+    }
+
     var body: some View {
         let p = store.people.first { $0.id == id }
         Form {
@@ -468,6 +637,18 @@ struct PersonEditView: View {
                 Button("名前を変える") { store.rename(id, to: name) }
                     .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || name == p?.name)
             }
+            Section {
+                if let scan = p?.faceScans.last {
+                    LabeledContent("最新の顔検出テスト", value: "\(PersonPickerView.date(Date(timeIntervalSince1970: Double(scan.endedAtMs) / 1000)))・\(faceScanOutcomeText(scan.outcome))")
+                    LabeledContent("解析内の顔検出率", value: scan.detectionRatio.map { "\(Int(($0 * 100).rounded()))%（\(scan.faceDetectedFrames)/\(scan.analyzedFrames)件）" } ?? "算出できません（解析結果なし）")
+                    LabeledContent("計測時間・カメラ", value: "\(Int(scan.durationS.rounded()))秒・\(CameraLens(rawValue: scan.camera)?.shortLabel ?? scan.camera)")
+                    Button("顔スキャン記録を消す", role: .destructive) { store.removeFaceScans(id) }
+                } else {
+                    Text("顔スキャンはありません")
+                }
+                Text("顔が検出できた割合のテストです。顔認証や本人確認の結果ではありません。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("顔の取得テスト") }
             Section {
                 ForEach(CameraLens.allCases) { l in
                     if let s = p?.saved(for: l.rawValue) {
@@ -484,7 +665,7 @@ struct PersonEditView: View {
                     }
                 }
             } header: { Text("保存した表情の普段（カメラごと）") } footer: {
-                Text("このカメラで今日の普段を記録し終えると、そのカメラの普段として自動で保存します（ほかのカメラの普段は変えません）")
+                Text("同じ本人の保存基準は、左右の正規化版と画像向きの版が一致する場合に別カメラでも使います。撮影条件の差は残るため、別カメラ基準の比較として表示します。版情報のない旧基準は元のカメラだけで使い、各カメラの基準は別々に保持します")
             }
             Section {
                 if let v = p?.voice {

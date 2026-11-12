@@ -35,7 +35,18 @@ struct SketchPalette {
 }
 
 /// 顔の部位（撮る側の「いま」の状態のカードで、違いが出ている部位を光らせる。v1.14〜）
-enum FaceRegion: Hashable { case brows, eyes, nose, mouth }
+enum FaceRegion: Hashable, CaseIterable {
+    case brows, eyes, nose, mouth
+
+    var label: String {
+        switch self {
+        case .brows: "眉"
+        case .eyes: "目"
+        case .nose: "鼻・上唇"
+        case .mouth: "口・頬"
+        }
+    }
+}
 
 /// 動きを写す顔の絵。blendshape の値に比例して形を変えるだけで、表情の名前・色・誇張は付けない
 struct FaceSketch: View {
@@ -43,8 +54,14 @@ struct FaceSketch: View {
     let shape: [String: Double]?
     var size: CGFloat = 120
     var tone: SketchTone = .medium
+    var showsBackground = true
+    /// Local preview-only mirroring. Stored measurements remain in the original camera coordinate system.
+    var mirroredHorizontally = false
     /// 光らせる部位とその色（指標の色、v1.14〜）。顔の色そのものは変えず、部位のまわりに縁取りと薄い光を足すだけ
-    var highlights: [FaceRegion: Color] = [:]
+    var highlights: [FaceRegion: [Color]] = [:]
+    /// 部位を選んだときの説明表示用。選択操作だけを提供し、値や判定は作らない。
+    var onRegionSelected: ((FaceRegion) -> Void)? = nil
+    var selectedRegion: FaceRegion? = nil
 
     /// 左右がこれを超えると、表情の数値は当てにならない
     static let sideLimit = 35.0
@@ -85,10 +102,49 @@ struct FaceSketch: View {
         Canvas { ctx, sz in
             draw(&ctx, sz, pal)
         }
-        .frame(width: size, height: size)
-        .rotationEffect(.degrees(roll))   // 頭の上が映像の右へ傾く（本人から見て左へ傾く）＝時計回り
-        .background(RoundedRectangle(cornerRadius: size * 0.12).fill(pal.background))
         .accessibilityHidden(true)
+        .frame(width: size, height: size)
+        .overlay {
+            if shape != nil, let onRegionSelected {
+                GeometryReader { geo in
+                    ForEach(FaceRegion.allCases, id: \.self) { region in
+                        let rect = Self.selectionZone(for: region)
+                        Button { onRegionSelected(region) } label: {
+                            RoundedRectangle(cornerRadius: size * 0.04)
+                                .fill(selectedRegion == region ? Color.blue.opacity(0.10) : .clear)
+                                .overlay {
+                                    if selectedRegion == region {
+                                        RoundedRectangle(cornerRadius: size * 0.04)
+                                            .stroke(Color.blue.opacity(0.8), lineWidth: 1.5)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("顔の部位：\(region.label)")
+                        .frame(width: geo.size.width * rect.width, height: geo.size.height * rect.height)
+                        .position(x: geo.size.width * (rect.minX + rect.width / 2),
+                                  y: geo.size.height * (rect.minY + rect.height / 2))
+                    }
+                }
+            }
+        }
+        .rotationEffect(.degrees(roll))   // 頭の上が映像の右へ傾く（本人から見て左へ傾く）＝時計回り
+        .scaleEffect(x: mirroredHorizontally ? -1 : 1, y: 1)
+        .background {
+            if showsBackground {
+                RoundedRectangle(cornerRadius: size * 0.12).fill(pal.background)
+            }
+        }
+    }
+
+    private static func selectionZone(for region: FaceRegion) -> CGRect {
+        switch region {
+        case .brows: CGRect(x: 0.25, y: 0.28, width: 0.50, height: 0.17)
+        case .eyes: CGRect(x: 0.20, y: 0.42, width: 0.60, height: 0.18)
+        case .nose: CGRect(x: 0.37, y: 0.52, width: 0.26, height: 0.19)
+        case .mouth: CGRect(x: 0.23, y: 0.65, width: 0.54, height: 0.20)
+        }
     }
 
     // 座標は顔の大きさ r を 1 とした (x 右, y 下, z 手前)。部品は奥行きを持たせ、yaw・pitch で回して映す
@@ -154,17 +210,9 @@ struct FaceSketch: View {
             let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
             let path = Path(roundedRect: rect, cornerRadius: rect.height / 2)
             ctx.fill(path, with: .color(color.opacity(0.28)))
-            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: max(2, 2.2 * lw), dash: []))
+            ctx.stroke(path, with: .color(pal.line.opacity(0.8)), style: StrokeStyle(lineWidth: max(3, 3.2 * lw), dash: []))
+            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: max(1.5, 1.8 * lw), dash: []))
         }
-        for (region, color) in highlights {
-            switch region {
-            case .brows: for side in [-1.0, 1.0] { glow(side * 0.30, -0.34, 0.22, 0.09, color) }
-            case .eyes: for side in [-1.0, 1.0] { glow(side * 0.31, -0.10, 0.19, 0.11, color) }
-            case .nose: glow(0, 0.17, 0.15, 0.13, color)
-            case .mouth: glow(0, 0.52, 0.30, 0.14, color)
-            }
-        }
-
         // 横を向いているときは、表情の部分を薄くする（参考程度）
         if turnedAway { ctx.opacity = 0.3 }
 
@@ -260,6 +308,19 @@ struct FaceSketch: View {
         stroke(Self.polyline(lowerOut), pal.line, 0.5, opacity: 0.3)
         stroke(Self.polyline(upperIn), pal.line, 1.2, opacity: 0.85)
         if open > 0.004 { stroke(Self.polyline(lowerIn), pal.line, 0.8, opacity: 0.6) }
+
+        // Draw highlights last so moving lips, brows, and eyelids cannot cover them.
+        for (region, colors) in highlights {
+            for (index, color) in colors.enumerated() {
+                let inset = Double(index) * 0.035
+                switch region {
+                case .brows: for side in [-1.0, 1.0] { glow(side * 0.30, -0.34, 0.22 - inset, 0.09 - inset / 2, color) }
+                case .eyes: for side in [-1.0, 1.0] { glow(side * 0.31, -0.10, 0.19 - inset, 0.11 - inset / 2, color) }
+                case .nose: glow(0, 0.17, 0.15 - inset, 0.13 - inset / 2, color)
+                case .mouth: glow(0, 0.52, 0.30 - inset, 0.14 - inset / 2, color)
+                }
+            }
+        }
     }
 
     /// 点を滑らかにつなぐ（Catmull-Rom を細かく区切った点の列）

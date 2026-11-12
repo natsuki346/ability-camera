@@ -1,20 +1,27 @@
 import SwiftUI
 
 /// 見る側（Mac の全画面 / iPad）の1画面。「今の値が、いつもの範囲のどこにあるか」と「何が・どちらに・どれだけ続いているか」を出す。
-/// 状態の名前や点数は出さない。撮る側から届いたものを出すだけで、何も保存しない（時間の流れもこの端末のメモリだけ）
+/// 解析状態・画像などは撮る側から受け取って表示し、家族の記録操作だけを撮る側の観察ファイルへ送る。
 struct ViewerView: View {
     @ObservedObject var link: ViewerLink     // つなぐのは ViewerShell（サイドバーで別の画面にしても切らない）
     var openMenu: (() -> Void)?              // サイドバーを開く（iPad・Mac のサイドバーがあるときは nil）
+    var openHistory: (() -> Void)? = nil
     @AppStorage("sketchTone") private var sketchTone = SketchTone.medium
     @State private var showSettings = false
-    @State private var detailPrompt: (tMs: Int64, mark: Mark, options: [String])?   // 見る側で押した印の「詳しく（任意）」（v1.13〜）
     @State private var span = 5 * 60.0      // 時間の流れに出す長さ（1分・5分・15分）
+    @State private var selectedFaceRegion: FaceRegion?
+    @State private var familyNoteTarget: LiveViewerFamilyNoteTarget?
+    @State private var familyNoteStartsWithVoice = false
+    @AppStorage("viewerTab") private var selectedTab = LiveTab.now.rawValue
 
     static let staleSeconds = 2.0
     static let usualBand = Color(red: 0xDC / 255, green: 0xE3 / 255, blue: 0xEA / 255)   // いつもの範囲：薄い青灰
     static let amber = Color(red: 0xE6 / 255, green: 0x9F / 255, blue: 0x00 / 255)       // いつもより上
     static let slate = Color(red: 0x5B / 255, green: 0x7F / 255, blue: 0xA6 / 255)       // いつもより下
     static let navy = ContentView.navy                                                  // 今の値
+    static let blue = Color(red: 29.0 / 255, green: 78.0 / 255, blue: 216.0 / 255)
+    static let canvas = Color(red: 0.96, green: 0.97, blue: 0.99)
+    static let border = Color(red: 0.87, green: 0.89, blue: 0.92)
 
     var body: some View {
         GeometryReader { geo in
@@ -27,31 +34,45 @@ struct ViewerView: View {
                 // 少し離れた所からも読めるよう、画面の幅に合わせて文字を大きくする
                 let k = min(max(geo.size.width / 1300, 0.85), 1.5)
                 let wide = geo.size.width >= 1000 && geo.size.width >= geo.size.height
-                let sideW = geo.size.width * 0.24
+                let leftW = geo.size.width * 0.25
+                let rightW = geo.size.width * 0.28
                 let sketch = wide
-                    ? max(160, min(sideW - 24, geo.size.height * 0.42, 460))
+                    ? max(160, min(leftW - 24, geo.size.height * 0.32, 400))
                     : max(150, min((geo.size.width - 32) / (video != nil ? 2.1 : 1.1), geo.size.height * 0.3, 400))
 
                 ZStack(alignment: .top) {
                     ScrollView {
                         VStack(spacing: 14 * k) {
-                            topBar(k)
                             if wide {
-                                HStack(alignment: .top, spacing: 14 * k) {
-                                    left(s, size: sketch, video: video, stacked: true, now: ctx.date, k).frame(width: sideW)
-                                    now(s, live: live, k).frame(maxWidth: .infinity)
-                                    right(s, now: ctx.date, k).frame(width: sideW)
+                                HStack(spacing: 16 * k) {
+                                    topBar(k).frame(maxWidth: .infinity)
+                                    tabSelector(k).frame(width: 250 * k)
                                 }
                             } else {
-                                left(s, size: sketch, video: video, stacked: false, now: ctx.date, k)
-                                now(s, live: live, k)
-                                right(s, now: ctx.date, k)
+                                topBar(k)
+                                tabSelector(k)
                             }
-                            timeline(live: live, now: ctx.date, k)
-                            buttons(s, live: live, k)
-                            Text("見る側は何も保存しません（時間の流れも、この端末のメモリにだけ最長15分置きます）。音声・顔の点・記録のファイルは届きません。")
-                                .font(.system(size: 12 * k)).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if selectedTab == LiveTab.now.rawValue {
+                                if wide {
+                                    HStack(alignment: .top, spacing: 14 * k) {
+                                        left(s, size: sketch, video: video, stacked: true, now: ctx.date, k).frame(width: leftW)
+                                        now(s, live: live, at: ctx.date, showAnalysis: false, showAudio: true, k).frame(maxWidth: .infinity)
+                                        right(s, now: ctx.date, showData: false, k).frame(width: rightW)
+                                    }
+                                } else {
+                                    left(s, size: sketch, video: video, stacked: false, now: ctx.date, k)
+                                    now(s, live: live, at: ctx.date, showAnalysis: false, showAudio: true, k)
+                                    right(s, now: ctx.date, showData: false, k)
+                                }
+                                recordAndSceneControls(s, live: live, wide: wide, k)
+                            } else {
+                                data(s, live: live, now: ctx.date, k)
+                            }
+                            if !wide || selectedTab != LiveTab.now.rawValue {
+                                Text("時間の流れはこの端末のメモリに最長15分表示します。音声・顔の点・観察ファイルは届きません。家族の記録はiPhoneへ送信し、保存確認後に確定します。")
+                                    .font(.system(size: 12 * k)).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                         .padding()
                         // 止まっているのを「違いがない」と見間違えないよう、全体を灰色に
@@ -59,11 +80,62 @@ struct ViewerView: View {
                         .opacity(live ? 1 : 0.45)
                         .padding(.top, live ? 0 : 150)
                     }
+                    .scrollDisabled(wide && geo.size.height >= 760)
                     if !live { notConnected.padding() }
                 }
             }
         }
+        .background(Self.canvas.ignoresSafeArea())
+        .foregroundStyle(Self.navy)
+        .preferredColorScheme(.light)
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(item: $familyNoteTarget) { target in
+            ViewerFamilyNoteSheet(link: link, target: target, startWithVoice: familyNoteStartsWithVoice)
+                .frame(minWidth: 420, minHeight: 460)
+        }
+    }
+
+    private func tabSelector(_ k: CGFloat) -> some View {
+        HStack(spacing: 6) {
+            ForEach([LiveTab.now, .data]) { tab in
+                let selected = selectedTab == tab.rawValue
+                Button { selectedTab = tab.rawValue } label: {
+                    Text(tab.title)
+                        .font(.system(size: 15 * k, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(Self.navy)
+                        .frame(maxWidth: .infinity, minHeight: 38 * k)
+                        .background(selected ? Self.blue.opacity(0.10) : Color.white, in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? Self.blue : Self.border, lineWidth: selected ? 1.5 : 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("表示")
+    }
+
+    @ViewBuilder
+    private func data(_ s: LiveState?, live: Bool, now: Date, _ k: CGFloat) -> some View {
+        metricsPanel(s, live: live, k)
+        audioMonitor(now: now, live: live, k)
+        card(k) { headTurns(now: now, k) }
+        card(k) {
+            VStack(alignment: .leading, spacing: 6 * k) {
+                caption("記録の質", k)
+                HStack(spacing: 20 * k) {
+                    number("顔が映っている割合", s?.faceRatio.map { "\(Int($0 * 100))%" }, k)
+                    number("解析コマ/秒", s?.fps.map { String(format: "%.1f", $0) }, k)
+                    number("このセッションで違いが出た回数", s?.diffCount.map { "\($0)回" }, k)
+                }
+            }
+        }
+        timeline(live: live, now: now, k)
+        Button(action: { openHistory?() }) {
+            Label("過去の記録を見る", systemImage: "clock.arrow.circlepath")
+        }
+        .buttonStyle(.bordered)
+        .disabled(openHistory == nil)
     }
 
     // MARK: 上
@@ -135,15 +207,42 @@ struct ViewerView: View {
     // MARK: 左：顔の絵・映像・顔の向き
 
     private func left(_ s: LiveState?, size: CGFloat, video: UIImage?, stacked: Bool, now: Date, _ k: CGFloat) -> some View {
-        VStack(spacing: 10 * k) {
+        let currentMotions = hasMatchingBaseline(s) ? FaceMotionItem.compared(z: metricZ(s), changes: faceDiffItems(s)) : []
+        return VStack(spacing: 10 * k) {
             if stacked {
-                sketch(s, size: size)
-                if let video { videoView(video, size: size, k) }
+                if video != nil || s != nil {
+                    HStack(alignment: .center, spacing: 6 * k) {
+                        sketch(s, size: size * 0.66)
+                        if let video {
+                            videoView(video, size: size * 0.27, k)
+                                .frame(width: size * 0.28)
+                        } else {
+                            videoWaiting(size: size * 0.28, k)
+                        }
+                    }
+                } else {
+                    sketch(s, size: size)
+                }
             } else {
                 HStack(alignment: .center, spacing: 12) {
                     sketch(s, size: size)
                     if let video { videoView(video, size: size, k) }
                 }
+            }
+            FaceMotionSummary(faceAvailable: s?.faceReadable == true && s?.shape != nil,
+                              baselineAvailable: hasMatchingBaseline(s),
+                              captureMs: s?.captureMs,
+                              motions: currentMotions)
+            if let region = selectedFaceRegion {
+                FaceRegionDetail(region: region,
+                                 faceAvailable: s?.faceReadable == true && s?.shape != nil,
+                                 baselineAvailable: hasMatchingBaseline(s),
+                                 currentValues: metricValues(s?.values),
+                                 baselineMeans: baselineMeans(s),
+                                 zValues: metricValues(s?.z),
+                                 changes: faceDiffItems(s),
+                                 motions: currentMotions,
+                                 onClose: { selectedFaceRegion = nil })
             }
             VStack(spacing: 4) {
                 if let shape = s?.shape, shape["yaw"] != nil {
@@ -157,9 +256,22 @@ struct ViewerView: View {
                 }
             }
             .multilineTextAlignment(.center)
-            card(k) { headTurns(now: now, k) }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func videoWaiting(size: CGFloat, _ k: CGFloat) -> some View {
+        VStack(spacing: 5 * k) {
+            Image(systemName: "video.slash").font(.system(size: 20 * k, weight: .medium))
+            Text("映像未受信").font(.system(size: 11 * k, weight: .medium))
+            Text("iPhone設定を確認").font(.system(size: 9 * k)).foregroundStyle(.white.opacity(0.78))
+        }
+        .foregroundStyle(.white)
+        .multilineTextAlignment(.center)
+        .frame(width: size, height: size * 4 / 3)
+        .background(Color.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("映像未受信。iPhoneの映像送信設定を確認")
     }
 
     /// 撮る側の時計での「今」（届かなくなっても進める。時間の流れの右端と同じ）
@@ -214,12 +326,59 @@ struct ViewerView: View {
     }
 
     private func sketch(_ s: LiveState?, size: CGFloat) -> some View {
-        FaceSketch(shape: s?.shape, size: size, tone: sketchTone)   // 撮る側と同じ描き方。読めない・つながっていないときは灰色
+        FaceSketch(shape: s?.shape, size: size, tone: sketchTone,
+                   mirroredHorizontally: s?.cameraPosition == CameraLens.front.rawValue,
+                   highlights: faceHighlights(s),
+                   onRegionSelected: { selectedFaceRegion = $0 },
+                   selectedRegion: selectedFaceRegion)   // 同じ模型を使い、選択時は届いた指標だけを説明
             .contextMenu {
                 Picker("絵の色", selection: $sketchTone) {
                     ForEach(SketchTone.allCases) { Text($0.rawValue).tag($0) }
                 }
             }
+    }
+
+    private func faceHighlights(_ s: LiveState?) -> [FaceRegion: [Color]] {
+        guard s?.faceReadable == true, hasMatchingBaseline(s) else { return [:] }
+        var result = DiffItem.faceHighlights(faceDiffItems(s))
+        for item in FaceMotionItem.compared(z: metricZ(s), changes: faceDiffItems(s)) where result[item.region]?.contains(item.color) != true {
+            result[item.region, default: []].append(item.color)
+        }
+        return result
+    }
+
+    private func metricZ(_ s: LiveState?) -> [Metric: Double] {
+        Dictionary(uniqueKeysWithValues: (s?.z ?? [:]).compactMap { key, value in
+            Metric(rawValue: key).map { ($0, value) }
+        })
+    }
+
+    private func faceDiffItems(_ s: LiveState?) -> [DiffItem] {
+        (s?.diffs ?? []).compactMap { diff -> DiffItem? in
+            guard let target = DiffTarget(key: diff.metric) else { return nil }
+            return DiffItem(target: target, above: diff.above, seconds: diff.seconds)
+        }.filter { !$0.isVoice }
+    }
+
+    private func metricValues(_ values: [String: Double]?) -> [Metric: Double] {
+        Dictionary(uniqueKeysWithValues: (values ?? [:]).compactMap { key, value in
+            Metric(rawValue: key).map { ($0, value) }
+        })
+    }
+
+    private func baselineMeans(_ s: LiveState?) -> [Metric: Double] {
+        guard hasMatchingBaseline(s), let stats = link.baseline?.metrics else { return [:] }
+        return Dictionary(uniqueKeysWithValues: stats.compactMap { key, stat in
+            guard let metric = Metric(rawValue: key), let mean = stat.mean else { return nil }
+            return (metric, mean)
+        })
+    }
+
+    private func hasMatchingBaseline(_ s: LiveState?) -> Bool {
+        guard s?.baselineLoaded == true, let baseline = link.baseline else { return false }
+        if let id = s?.defaultBaselineID, id != baseline.baselineID { return false }
+        if let personID = s?.subjectID, let baselinePersonID = baseline.personID, personID != baselinePersonID { return false }
+        return true
     }
 
     private func videoView(_ video: UIImage, size: CGFloat, _ k: CGFloat) -> some View {
@@ -234,29 +393,44 @@ struct ViewerView: View {
 
     // MARK: 真ん中：いま
 
-    private func now(_ s: LiveState?, live: Bool, _ k: CGFloat) -> some View {
+    private func now(_ s: LiveState?, live: Bool, at: Date, showAnalysis: Bool = true, showAudio: Bool = true, _ k: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 12 * k) {
             card(k) {
-                VStack(alignment: .leading, spacing: 8 * k) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("いま").font(.system(size: 26 * k, weight: .bold)).foregroundStyle(Palette.face)
-                        Spacer()
-                        if !live { Text(lastReceivedText).font(.system(size: 14 * k)).foregroundStyle(.secondary) }
-                    }
-                    groupHeader("表情", reason: faceReason(s), color: Palette.progress, k)
-                    ForEach(Metric.main.filter(\.isFace), id: \.self) { m in
-                        meterRow(m, s, faded: faceReason(s) != nil, k)
-                    }
-                    eyesRow(s, faded: faceReason(s) != nil, k)
-                    groupHeader("声", reason: voiceReason(s), color: s?.otherVoice == true && s?.voiceSec == nil ? Palette.voice : Palette.progress, k).padding(.top, 4 * k)
-                    ForEach(Metric.main.filter { !$0.isFace }, id: \.self) { m in
-                        meterRow(m, s, faded: false, k)
-                    }
-                    voiceOnRow(s, k)
-                    meterLegend(k).padding(.top, 2 * k)
+                VStack(alignment: .leading, spacing: 4 * k) {
+                    Text("観察状態").font(.system(size: 18 * k, weight: .semibold))
+                    Text("対象：\(s?.personName ?? "未選択")")
+                    Text("デフォルト基準線：\(s?.baselineLoaded == true ? "読み込み済み" : "未読込")\(s?.defaultBaselineID.map { "（\($0.prefix(8))）" } ?? "")")
+                    Text("比較：\(s?.baselineSource == "default_face" ? "本人のデフォルト基準線" : (s?.baselineStatus ?? "未比較"))")
+                    Text("カメラ：\(s?.cameraPosition ?? "不明")・顔：\(s?.faceAcquisitionStatus ?? "状態不明")")
                 }
+                .font(.system(size: 14 * k)).foregroundStyle(.secondary)
             }
+            if showAnalysis { metricsPanel(s, live: live, k) }
             card(k) { differences(s, k) }
+        if showAudio { audioMonitor(now: at, live: live, k, compact: true) }
+        }
+    }
+
+    private func metricsPanel(_ s: LiveState?, live: Bool, _ k: CGFloat) -> some View {
+        card(k) {
+            VStack(alignment: .leading, spacing: 8 * k) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("表情・音声の詳細").font(.system(size: 22 * k, weight: .bold)).foregroundStyle(Palette.face)
+                    Spacer()
+                    if !live { Text(lastReceivedText).font(.system(size: 14 * k)).foregroundStyle(.secondary) }
+                }
+                groupHeader("表情", reason: faceReason(s), color: Palette.progress, k)
+                ForEach(Metric.main.filter(\.isFace), id: \.self) { m in
+                    meterRow(m, s, faded: faceReason(s) != nil, k)
+                }
+                eyesRow(s, faded: faceReason(s) != nil, k)
+                groupHeader("声", reason: voiceReason(s), color: s?.otherVoice == true && s?.voiceSec == nil ? Palette.voice : Palette.progress, k).padding(.top, 4 * k)
+                ForEach(Metric.main.filter { !$0.isFace }, id: \.self) { m in
+                    meterRow(m, s, faded: false, k)
+                }
+                voiceOnRow(s, k)
+                meterLegend(k).padding(.top, 2 * k)
+            }
         }
     }
 
@@ -264,6 +438,7 @@ struct ViewerView: View {
     private func faceReason(_ s: LiveState?) -> String? {
         guard let s else { return nil }
         if !s.recording { return "記録していません" }
+        if s.baselineLoaded != true { return s.baselineStatus ?? "デフォルト基準線を読み込めません" }
         if !s.baselineReady {
             return "普段を記録中 \(s.baselineSec ?? 0)/\(s.baselineTotal)秒" + (s.baselineWait.map { "（\($0)）" } ?? "")
         }
@@ -368,18 +543,18 @@ struct ViewerView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 声が出た（v1.7〜）：メーターは作らず、本人の声が出ているかどうかと続いている秒数だけ（普段とは比べない。声の普段が無くても出す）
+    /// 顔・口元・F0による発声候補。音量活動、WeSpeakerの話者候補、普段との比較とは別。
     private func voiceOnRow(_ s: LiveState?, _ k: CGFloat) -> some View {
         let on = s.flatMap { $0.recording ? $0.voiceOn : nil }
         let sec = s?.diffs?.first { $0.metric == DiffTarget.voiceOnKey }?.seconds
-        let status = on == true ? "声が出た（\(sec ?? 0)秒）" : on == false ? "出ていない" : ""
+        let status = on == true ? "候補区間 \(sec ?? 0)秒" : on == false ? "候補区間なし" : (s?.recording == true ? "未取得" : "")
         return HStack(alignment: .center, spacing: 12 * k) {
             HStack(spacing: 6) {
                 Circle().fill(DiffTarget.voiceOnColor).frame(width: 10 * k, height: 10 * k)
                 Text(DiffTarget.voiceOnLabel).font(.system(size: 19 * k, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7)
             }
             .frame(width: 140 * k, alignment: .leading)
-            Text("普段とは比べず、本人の声が出たかどうかだけ（0.3秒以上）")
+            Text("口元・F0による候補。話者照合とは別。短い間隔を含む区間長")
                 .font(.system(size: 12 * k)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(status)
@@ -406,10 +581,29 @@ struct ViewerView: View {
     /// いつもとの違いの一覧（大きな文字で、続いている秒数つき）
     private func differences(_ s: LiveState?, _ k: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 6 * k) {
-            Text("いつもとの違い").font(.system(size: 15 * k, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("変化ログ").font(.system(size: 16 * k, weight: .bold)).foregroundStyle(Self.navy)
             if let s {
+                let baselineMatches = hasMatchingBaseline(s)
+                let currentMotions = baselineMatches ? FaceMotionItem.compared(z: metricZ(s), changes: faceDiffItems(s)) : []
+                if currentMotions.isEmpty, s.faceReadable, baselineMatches {
+                    Text("現在、表示基準を超える普段との差はありません")
+                        .font(.system(size: 14 * k)).foregroundStyle(.secondary)
+                } else if s.faceReadable, !baselineMatches {
+                    Text("模型は現在の顔形状を表示中。普段との差は未判定です。")
+                        .font(.system(size: 14 * k)).foregroundStyle(.secondary)
+                }
+                ForEach(currentMotions) { motion in
+                    HStack(spacing: 6 * k) {
+                        Circle().fill(motion.color).frame(width: 8 * k, height: 8 * k)
+                        Text("\(motion.region.label)：\(motion.label)" + (motion.value.map { "（z \(String(format: "%+.2f", $0))）" } ?? ""))
+                            .font(.system(size: 15 * k, weight: .medium)).foregroundStyle(motion.color)
+                        Spacer(minLength: 3)
+                        Text(Self.time(ms: s.captureMs)).font(.system(size: 12 * k).monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                }
                 if !s.faceReadable {
-                    Text("顔が読めません（映っていない・動きが大きい）").font(.system(size: 20 * k, weight: .semibold))
+                    Text("顔を取得できません").font(.system(size: 20 * k, weight: .semibold))
                 }
                 if !s.recording || !s.baselineReady {
                     Text("普段を記録し終えると出ます").font(.system(size: 18 * k)).foregroundStyle(.secondary)
@@ -418,8 +612,10 @@ struct ViewerView: View {
                         .font(.system(size: 22 * k))
                 } else {
                     // メーターの点と同じ色の印と、種類の色の太い文字（v1.10.5〜）。diffs は differences と同じ順
-                    ForEach(Array(s.differences.enumerated()), id: \.element) { i, text in
-                        DiffLineView(text: text, target: s.diffs.flatMap { i < $0.count ? DiffTarget(key: $0[i].metric) : nil },
+                    ForEach(Array(s.differences.prefix(3).enumerated()), id: \.element) { i, text in
+                        let target = s.diffs.flatMap { i < $0.count ? DiffTarget(key: $0[i].metric) : nil }
+                        let active = target.flatMap { target in s.activeChanges?.first { $0.target == target.key } }
+                        DiffLineView(text: text + (active.map(changeSpeakerSuffix) ?? ""), target: target,
                                      font: .system(size: 28 * k, weight: .bold), markerSize: 14 * k)
                     }
                     // 前に同じ組み合わせのとき、家族が付けた印（v1.13〜。印の数と、詳しい中身の上位2つ。家族の記録をそのまま並べる）
@@ -438,12 +634,191 @@ struct ViewerView: View {
             } else {
                 Text("–").font(.system(size: 22 * k)).foregroundStyle(.secondary)
             }
+            let recentEnded = Array(link.endedChanges.suffix(2).reversed())
+            if !recentEnded.isEmpty {
+                Divider().padding(.vertical, 3 * k)
+                Text("直近に終了した変化").font(.system(size: 14 * k, weight: .semibold)).foregroundStyle(.secondary)
+                ForEach(recentEnded) { change in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(change.label)\(changeSpeakerSuffix(change))")
+                            .font(.system(size: 17 * k, weight: .medium)).lineLimit(2)
+                        Text("\(Self.time(ms: change.startMs))–\(Self.time(ms: change.endMs))・\(Int((Double(change.durationMs) / 1000).rounded()))秒\(change.state == "interrupted" ? "・取得中断で区切り" : change.state == "recording_ended" ? "・観察終了で区切り" : "")")
+                            .font(.system(size: 12 * k, design: .rounded)).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
+    }
+
+    private func audioMonitor(now: Date, live: Bool, _ k: CGFloat, compact: Bool = false) -> some View {
+        let state = link.state
+        let sessionID = state?.sessionID
+        let windowEnd = state.map { Double($0.captureMs) / 1000 + now.timeIntervalSince(link.lastReceived ?? now) } ?? now.timeIntervalSince1970
+        let windowStart = windowEnd - AudioLevelHistory.windowSeconds
+        let samples = link.audioLevelHistory.samples.filter { $0.at >= windowStart && $0.at <= windowEnd }
+        let latestSample = samples.last
+        let rmsFresh = live && state?.recording == true && latestSample.map { windowEnd - $0.at <= 1.5 } == true
+        let currentDBFS: String
+        if rmsFresh, let latestSample {
+            currentDBFS = String(format: "%.1f dBFS", latestSample.rmsDB)
+        } else {
+            currentDBFS = "—"
+        }
+        let speaker: String
+        if !live { speaker = "更新停止・現在の話者判定なし" }
+        else if state?.recording != true { speaker = "観察停止・新しい話者判定なし" }
+        else if state?.speakerEnabled == false { speaker = "話者候補の解析なし" }
+        else if !rmsFresh { speaker = "音量更新停止・話者不明" }
+        else if let latestSample { speaker = currentSpeakerText(at: latestSample.at, sessionID: sessionID) }
+        else { speaker = "不明・判定結果なし" }
+
+        return card(k) {
+            VStack(alignment: .leading, spacing: 6 * k) {
+                HStack {
+                    Text("音量の推移").font(.system(size: (compact ? 15 : 18) * k, weight: .bold)).foregroundStyle(Self.navy)
+                    Spacer()
+                    Text("\(currentDBFS)").font(.system(size: 15 * k, weight: .semibold).monospacedDigit())
+                }
+                if !compact {
+                    Text("1つのマイクが捉えた混合音のRMS要約値")
+                        .font(.system(size: 12 * k)).foregroundStyle(.secondary)
+                }
+                Canvas { context, size in
+                    let middle = size.height / 2
+                    let left: CGFloat = 42
+                    let width = max(1, size.width - left - 4)
+                    var baseline = Path(); baseline.move(to: CGPoint(x: left, y: middle)); baseline.addLine(to: CGPoint(x: size.width, y: middle))
+                    context.stroke(baseline, with: .color(.gray.opacity(0.55)), lineWidth: 0.8)
+                    for f in [0.0, 0.5, 1.0] {
+                        let x = left + width * f
+                        var grid = Path(); grid.move(to: CGPoint(x: x, y: 2)); grid.addLine(to: CGPoint(x: x, y: size.height - 2))
+                        context.stroke(grid, with: .color(.gray.opacity(0.16)), lineWidth: 0.6)
+                    }
+                    context.draw(Text("0").font(.system(size: 9 * k)).foregroundColor(.secondary), at: CGPoint(x: left - 6, y: 3), anchor: .topTrailing)
+                    context.draw(Text("−60").font(.system(size: 9 * k)).foregroundColor(.secondary), at: CGPoint(x: left - 6, y: size.height - 3), anchor: .bottomTrailing)
+                    for sample in samples {
+                        let fraction = (sample.at - windowStart) / AudioLevelHistory.windowSeconds
+                        guard fraction >= 0, fraction <= 1 else { continue }
+                        let x = left + width * CGFloat(fraction)
+                        let half = (size.height * 0.44) * CGFloat(AudioLevelHistory.envelopeFraction(for: sample.rmsDB))
+                        guard half > 0 else { continue }
+                        let kind = candidateKind(at: sample.at, sessionID: sessionID) ?? .unknown
+                        var bar = Path(); bar.move(to: CGPoint(x: x, y: middle - half)); bar.addLine(to: CGPoint(x: x, y: middle + half))
+                        context.stroke(bar, with: .color(speakerColor(kind)), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    }
+                    if samples.isEmpty {
+                        context.draw(Text(live ? "音量データ待ち" : "受信停止中・新しい値はありません")
+                            .font(.system(size: 12 * k)).foregroundColor(.secondary), at: CGPoint(x: size.width / 2, y: middle))
+                    }
+                    if live, let sessionID {
+                        let intervals = candidateIntervals(sessionID: sessionID)
+                        let runs = SpeakerCandidateDisplay.runs(intervals, from: windowStart, through: windowEnd)
+                        var lastLabelX: CGFloat?
+                        for run in runs {
+                            guard run.endAt - run.startAt >= 1.2 else { continue }
+                            let x = left + width * CGFloat(((run.startAt + run.endAt) / 2 - windowStart) / AudioLevelHistory.windowSeconds)
+                            if let lastLabelX, x - lastLabelX < 58 * k { continue }
+                            let label = speakerLabel(kind: run.kind, candidateID: run.personID, sessionID: sessionID)
+                            let clipped = SpeakerCandidateDisplay.abbreviated(label, maximumCharacters: 8)
+                            context.draw(Text(clipped).font(.system(size: 10 * k, weight: .semibold)).foregroundColor(speakerColor(run.kind)),
+                                         at: CGPoint(x: min(max(x, left + 24), size.width - 30), y: size.height - 1), anchor: .bottom)
+                            lastLabelX = x
+                        }
+                    }
+                }
+                .frame(height: (compact ? 48 : 88) * k)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.3)))
+                HStack(spacing: (compact ? 8 : 14) * k) {
+                    speakerLegend(.subjectCandidate, "本人候補")
+                    speakerLegend(.caregiverCandidate, compact ? "介助者候補" : "登録介助者候補")
+                    speakerLegend(.unknown, compact ? "不明" : "不明・判定保留")
+                }
+                Text("直近の話者：\(speaker)")
+                    .font(.system(size: 15 * k, weight: .semibold)).foregroundStyle(Self.navy).lineLimit(1)
+                HStack { Text("20秒前"); Spacer(); Text("最新の測定") }
+                    .font(.system(size: 11 * k)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func currentSpeakerText(at time: TimeInterval, sessionID: String?) -> String {
+        guard let candidate = latestCandidate(at: time, sessionID: sessionID) else {
+            return "不明・判定結果なし"
+        }
+        guard candidate.status == "candidate", candidate.kind != .unknown else { return "不明・判定保留" }
+        let label = speakerLabel(kind: candidate.kind, candidateID: candidate.candidateID, sessionID: candidate.sessionID)
+        return candidate.kind == .caregiverCandidate ? "\(label)（登録介助者候補）" : "\(label)・一致候補"
+    }
+
+    private func latestCandidate(at time: TimeInterval, sessionID: String?) -> LiveSpeakerCandidate? {
+        guard let sessionID else { return nil }
+        let matches = link.speakerCandidates.filter {
+            $0.sessionID == sessionID && Double($0.startMs) / 1000 <= time && Double($0.endMs) / 1000 >= time
+        }
+        guard let first = matches.first,
+              matches.allSatisfy({ $0.kind == first.kind && $0.candidateID == first.candidateID && $0.status == first.status }) else {
+            return nil
+        }
+        return first
+    }
+
+    private func candidateKind(at time: TimeInterval, sessionID: String?) -> SpeakerCandidateKind? {
+        guard let sessionID else { return nil }
+        return SpeakerCandidateTimeline.classification(at: time, intervals: candidateIntervals(sessionID: sessionID))?.kind
+    }
+
+    private func candidateIntervals(sessionID: String) -> [SpeakerCandidateInterval] {
+        link.speakerCandidates.filter { $0.sessionID == sessionID }.map {
+            SpeakerCandidateInterval(startAt: Double($0.startMs) / 1000, endAt: Double($0.endMs) / 1000,
+                kind: $0.status == "candidate" ? $0.kind : .unknown,
+                personID: $0.status == "candidate" ? $0.candidateID : nil)
+        }
+    }
+
+    private func speakerLabel(kind: SpeakerCandidateKind, candidateID: String?, sessionID: String?) -> String {
+        guard let roster = link.profileRoster, roster.sessionID == sessionID else {
+            return kind == .caregiverCandidate ? "登録者不明" : kind == .subjectCandidate ? "本人候補" : "不明"
+        }
+        return SpeakerCandidateDisplay.label(kind: kind, personID: candidateID,
+            caregiverNames: SpeakerCandidateDisplay.nameMap(roster.caregivers.map { ($0.id, $0.name) }),
+            subjectNames: roster.subjectID.map { [ $0: roster.subjectName ?? "" ] } ?? [:])
+    }
+
+    private func speakerColor(_ kind: SpeakerCandidateKind) -> Color {
+        switch kind {
+        case .subjectCandidate: Color(red: 0.0, green: 0.42, blue: 0.52)
+        case .caregiverCandidate: .purple
+        case .unknown: .gray
+        }
+    }
+
+    private func speakerLegend(_ kind: SpeakerCandidateKind, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(speakerColor(kind)).frame(width: 8, height: 8)
+            Text(label).font(.system(size: 11)).lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func changeSpeakerSuffix(_ change: LiveChangeRecord) -> String {
+        guard change.target == DiffTarget.voiceOnKey else { return "" }
+        let intervals = link.speakerCandidates.filter { $0.sessionID == change.sessionID }.map {
+            SpeakerCandidateInterval(startAt: Double($0.startMs) / 1000, endAt: Double($0.endMs) / 1000,
+                kind: $0.status == "candidate" ? $0.kind : .unknown,
+                personID: $0.status == "candidate" ? $0.candidateID : nil,
+                wallStartAt: Double($0.startMs) / 1000, wallEndAt: Double($0.endMs) / 1000)
+        }
+        guard let result = SpeakerCandidateDisplay.overlappingResult(startAt: Double(change.startMs) / 1000,
+                endAt: Double(change.endMs) / 1000, intervals: intervals) else { return "" }
+        guard result.kind != .unknown else { return "｜話者不明・判定保留" }
+        return "｜\(speakerLabel(kind: result.kind, candidateID: result.personID, sessionID: change.sessionID))（候補）"
     }
 
     // MARK: 右：記録の状態・つながり・記録の質・違いが出た回数・印と場面
 
-    private func right(_ s: LiveState?, now: Date, _ k: CGFloat) -> some View {
+    private func right(_ s: LiveState?, now: Date, showData: Bool = true, _ k: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 12 * k) {
             card(k) { recordState(s, now: now, k) }
             card(k) {
@@ -454,17 +829,17 @@ struct ViewerView: View {
                 }
                 .font(.system(size: 15 * k).monospacedDigit())
             }
-            card(k) {
-                VStack(alignment: .leading, spacing: 6 * k) {
-                    caption("記録の質", k)
-                    HStack(spacing: 20 * k) {
-                        number("顔が映っている割合", s?.faceRatio.map { "\(Int($0 * 100))%" }, k)
-                        number("解析コマ/秒", s?.fps.map { String(format: "%.1f", $0) }, k)
+            if showData {
+                card(k) {
+                    VStack(alignment: .leading, spacing: 6 * k) {
+                        caption("記録の質", k)
+                        HStack(spacing: 20 * k) {
+                            number("顔が映っている割合", s?.faceRatio.map { "\(Int($0 * 100))%" }, k)
+                            number("解析コマ/秒", s?.fps.map { String(format: "%.1f", $0) }, k)
+                        }
                     }
                 }
-            }
-            card(k) {
-                number("このセッションで違いが出た回数", s?.diffCount.map { "\($0)回" }, k)
+                card(k) { number("このセッションで違いが出た回数", s?.diffCount.map { "\($0)回" }, k) }
             }
             card(k) { recentEvents(k) }
         }
@@ -499,7 +874,7 @@ struct ViewerView: View {
 
     /// 直近の家族の印・場面（時刻つき、新しい順）
     private func recentEvents(_ k: CGFloat) -> some View {
-        let recent = Array(link.events.suffix(6).reversed())
+        let recent = Array(link.events.suffix(3).reversed())
         return VStack(alignment: .leading, spacing: 4 * k) {
             caption("家族の印・場面（直近）", k)
             if recent.isEmpty {
@@ -531,7 +906,9 @@ struct ViewerView: View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12 * k)
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.3)))
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Self.border, lineWidth: 1))
+            .shadow(color: Self.navy.opacity(0.04), radius: 5, y: 2)
     }
 
     // MARK: 下：時間の流れ
@@ -572,7 +949,7 @@ struct ViewerView: View {
             HStack(spacing: 4) { sw(Self.slate.opacity(TimelineChart.fillOpacity)); Text("いつもより下（小さい・低い）") }
             HStack(spacing: 4) { sw(Self.usualBand); Text("いつもの範囲") }
             HStack(spacing: 4) { sw(DiffTarget.eyesClosedColor.opacity(TimelineChart.fillOpacity)); Text("目を閉じていた") }
-            HStack(spacing: 4) { sw(DiffTarget.voiceOnColor.opacity(TimelineChart.fillOpacity)); Text("声が出た") }
+            HStack(spacing: 4) { sw(DiffTarget.voiceOnColor.opacity(TimelineChart.fillOpacity)); Text(DiffTarget.voiceOnLabel) }
             HStack(spacing: 4) {
                 Canvas { ctx, size in
                     ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.secondary.opacity(0.08)))
@@ -605,62 +982,125 @@ struct ViewerView: View {
         .lineLimit(1).minimumScaleFactor(0.6)
     }
 
-    // MARK: 印と場面のボタン
+    // MARK: 家族の記録と場面
 
-    private func buttons(_ s: LiveState?, live: Bool, _ k: CGFloat) -> some View {
-        VStack(spacing: 8 * k) {
-            // 見る側から印と場面を付ける（撮る側の記録に、どの端末で押したかと一緒に残る）
-            HStack(spacing: 8) {
-                Text("家族の印").font(.system(size: 14 * k)).foregroundStyle(.secondary).frame(minWidth: 90 * k, alignment: .leading)
-                ForEach(Mark.allCases) { m in
-                    Button {
-                        // 快・不快なら「詳しく（任意）」を数秒出す（v1.13〜。選択肢は撮る側の、記録している人のもの）
-                        if let t = link.sendEvent(kind: "mark", value: m.rawValue), let opts = s?.markDetails?[m.rawValue], !opts.isEmpty {
-                            detailPrompt = (t, m, opts)
-                            Task {
-                                try? await Task.sleep(for: .seconds(AnalysisModel.markDetailSeconds))
-                                if detailPrompt?.tMs == t { detailPrompt = nil }
-                            }
-                        } else {
-                            detailPrompt = nil
-                        }
-                    } label: {
-                        Text(m.rawValue).font(.system(size: 20 * k, weight: .bold)).frame(maxWidth: .infinity, minHeight: 44 * k)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(m == .pleasant ? .teal : m == .unpleasant ? .indigo : .gray)
+    private func recordAndSceneControls(_ s: LiveState?, live: Bool, wide: Bool, _ k: CGFloat) -> some View {
+        VStack(spacing: 10 * k) {
+            familyNoteActions(k)
+            sceneControls(s, live: live, k)
+        }
+    }
+
+    private func familyNoteActions(_ k: CGFloat) -> some View {
+        card(k) {
+            VStack(alignment: .leading, spacing: 8 * k) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("家族の記録").font(.system(size: 17 * k, weight: .bold))
+                    Spacer()
+                    Text(link.makeFamilyNoteTarget() == nil ? "iPhoneの観察中に記録できます" : "入力内容をiPhoneの観察記録へ保存")
+                        .font(.system(size: 12 * k, weight: .medium)).foregroundStyle(.secondary)
                 }
-            }
-            if let p = detailPrompt {
-                HStack(spacing: 8) {
-                    Text("詳しく（任意）：\(p.mark.rawValue)").font(.system(size: 14 * k)).foregroundStyle(.secondary)
-                        .frame(minWidth: 90 * k, alignment: .leading)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(p.options, id: \.self) { o in
-                                Button(o) { link.sendEvent(kind: "mark_detail", value: o, tMs: p.tMs); detailPrompt = nil }
-                                    .font(.system(size: 16 * k)).buttonStyle(.bordered).frame(minHeight: 44)
-                            }
-                        }
+                GeometryReader { proxy in
+                    let gap = 10 * k
+                    let availableWidth = max(0, proxy.size.width - gap)
+                    HStack(spacing: gap) {
+                        familyNoteAction("話して記録", detail: "音声を端末内で文字起こし", systemImage: "mic.fill", voice: true, k)
+                            .frame(width: availableWidth * 0.6)
+                        familyNoteAction("文字で記録", detail: "文章を入力", systemImage: "keyboard", voice: false, k)
+                            .frame(width: availableWidth * 0.4)
                     }
                 }
-            }
-            HStack(spacing: 8) {
-                Text("場面：\(s?.scene ?? "なし")").font(.system(size: 14 * k)).foregroundStyle(.secondary)
-                    .frame(minWidth: 90 * k, alignment: .leading)
-                ForEach(CareScene.allCases) { c in
-                    let on = s?.scene == c.rawValue
-                    Button { link.sendEvent(kind: "scene", value: on ? "なし" : c.rawValue) } label: {
-                        Text(c.rawValue).font(.system(size: 16 * k)).lineLimit(1).minimumScaleFactor(0.7)
-                            .frame(maxWidth: .infinity, minHeight: 34 * k)
+                .frame(height: 112 * k)
+                if let pending = link.latestPendingFamilyNoteStatus {
+                    HStack(spacing: 8 * k) {
+                        Text(pending.state == "sending" ? "家族記録を送信中" : pending.state == "disconnected" ? "未接続・家族記録は未送信" : "家族記録の保存結果未確認")
+                            .font(.system(size: 11 * k, weight: .medium)).foregroundStyle(pending.state == "sending" ? Self.blue : .orange)
+                        Spacer(minLength: 0)
+                        Button("再送") { link.retryFamilyNote(operationID: pending.operationID) }
+                            .font(.system(size: 11 * k, weight: .semibold))
+                        Button("破棄") { link.discardFamilyNote(operationID: pending.operationID) }
+                            .font(.system(size: 11 * k, weight: .medium)).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(on ? .accentColor : .secondary)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: on ? 2 : 0))
                 }
             }
         }
-        .disabled(!live || s?.recording != true)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func familyNoteAction(_ title: String, detail: String, systemImage: String, voice: Bool, _ k: CGFloat) -> some View {
+        Button {
+            guard let target = link.makeFamilyNoteTarget() else {
+                link.notice = "家族の記録を送るには、iPhoneで対象者を選び観察を開始してください"
+                return
+            }
+            familyNoteStartsWithVoice = voice
+            familyNoteTarget = target
+        } label: {
+            VStack(spacing: 7 * k) {
+                Image(systemName: systemImage).font(.system(size: 32 * k, weight: .semibold))
+                Text(title).font(.system(size: 17 * k, weight: .bold)).lineLimit(1).minimumScaleFactor(0.75)
+                Text(detail).font(.system(size: 11 * k, weight: .medium)).foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, minHeight: 108 * k)
+            .foregroundStyle(.white)
+            .background(Self.blue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title)。\(detail)")
+    }
+
+    private func sceneControls(_ s: LiveState?, live: Bool, _ k: CGFloat) -> some View {
+        card(k) {
+            VStack(alignment: .leading, spacing: 8 * k) {
+                HStack {
+                    Text("現在の場面").font(.system(size: 16 * k, weight: .bold))
+                    Spacer()
+                    Text(s?.scene ?? "なし").font(.system(size: 15 * k, weight: .semibold)).foregroundStyle(Self.blue)
+                }
+                HStack(spacing: 7 * k) {
+                    ForEach(CareScene.allCases) { scene in
+                        let selected = s?.scene == scene.rawValue
+                        Button {
+                            link.sendEvent(kind: "scene", value: selected ? "なし" : scene.rawValue)
+                        } label: {
+                            Text(scene.rawValue)
+                                .font(.system(size: 14 * k, weight: selected ? .semibold : .regular))
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(maxWidth: .infinity, minHeight: 40 * k)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(selected ? Self.blue : Self.navy)
+                        .background(selected ? Self.blue.opacity(0.10) : Self.canvas,
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(selected ? Self.blue : Self.border, lineWidth: selected ? 1.5 : 1))
+                        .disabled(!live || s?.recording != true)
+                    }
+                }
+                if let receipt = link.latestEventStatus {
+                    HStack(spacing: 8) {
+                        Text(eventStatusText(receipt)).font(.system(size: 12 * k, weight: .medium))
+                            .foregroundStyle(receipt.state == "saved" ? .green : receipt.state == "failed" ? .red : .secondary)
+                            .lineLimit(2)
+                        if receipt.state == "failed" {
+                            Button("再送信") { link.retryLatestEvent() }
+                                .buttonStyle(.bordered).tint(Self.blue).font(.system(size: 12 * k))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func eventStatusText(_ receipt: ViewerEventStatus) -> String {
+        let label = receipt.kind == "scene" ? "場面" : "家族の印"
+        switch receipt.state {
+        case "sending": return "\(label)「\(receipt.value)」送信中・保存確認待ち"
+        case "saved": return "iPhoneに保存しました：\(label)「\(receipt.value)」・\(Self.time(ms: receipt.tMs))"
+        case "failed": return "保存できませんでした：\(receipt.reason ?? "理由不明")"
+        default: return "送信結果不明・保存未確認：\(label)「\(receipt.value)」"
+        }
     }
 
     // MARK: 時刻
@@ -678,6 +1118,173 @@ struct ViewerView: View {
 
     static func time(_ d: Date) -> String { hms.string(from: d) }
     static func time(ms: Int64) -> String { time(Date(timeIntervalSince1970: Double(ms) / 1000)) }
+}
+
+private struct ViewerFamilyNoteSheet: View {
+    @ObservedObject var link: ViewerLink
+    let target: LiveViewerFamilyNoteTarget
+    let startWithVoice: Bool
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var voiceInput: FamilyVoiceInputModel
+    @State private var text = ""
+    @State private var lastTranscript = ""
+    @State private var submission: LiveFamilyNoteSubmission?
+
+    init(link: ViewerLink, target: LiveViewerFamilyNoteTarget, startWithVoice: Bool) {
+        self.link = link
+        self.target = target
+        self.startWithVoice = startWithVoice
+        _voiceInput = StateObject(wrappedValue: FamilyVoiceInputModel(analyzer: AudioAnalyzer()))
+    }
+
+    private var status: ViewerEventStatus? {
+        guard let submission else { return nil }
+        return link.familyNoteStatuses[submission.operationID]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(startWithVoice ? "話して記録" : "文字で記録").font(.title2.bold())
+                    Text("\(target.subjectName)・観察中の記録へ保存")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("閉じる") { close() }.keyboardShortcut(.cancelAction)
+            }
+
+            if startWithVoice {
+                HStack(spacing: 10) {
+                    if voiceInput.phase == .recording {
+                        Button { voiceInput.finish() } label: { Label("停止", systemImage: "stop.fill") }
+                            .buttonStyle(.borderedProminent).tint(ViewerView.blue)
+                    } else if voiceInput.phase == .starting || voiceInput.phase == .processing {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(voiceStatusText).font(.caption).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Label(audioLevelText, systemImage: voiceInput.inputHasSignal ? "waveform" : "waveform.slash")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(voiceInput.inputHasSignal ? ViewerView.blue : .secondary)
+                    HStack(spacing: 3) {
+                        ForEach(Array(voiceInput.waveformLevels.enumerated()), id: \.offset) { _, level in
+                            Capsule()
+                                .fill(level > 0.04 ? ViewerView.blue : ViewerView.border)
+                                .frame(width: 4, height: max(3, CGFloat(level) * 34))
+                                .frame(maxHeight: .infinity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42)
+                    .accessibilityLabel("マイク音量のリアルタイム表示")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(ViewerView.border, lineWidth: 1))
+                Text("日本語のオンデバイス文字起こしを使います。音声ファイルは保存・送信せず、確認した文字だけを送ります。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Text(startWithVoice ? "認識結果（編集できます）" : "記録内容")
+                .font(.headline)
+            TextEditor(text: $text)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .padding(7)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(ViewerView.border, lineWidth: 1))
+                .frame(minHeight: 170)
+
+            if let error = voiceInput.errorMessage, startWithVoice {
+                Text(error).font(.caption).foregroundStyle(.orange)
+            }
+            if let status {
+                Label(statusLabel(status), systemImage: status.state == "saved" ? "checkmark.circle.fill" : status.state == "sending" ? "arrow.up.circle" : "exclamationmark.circle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(status.state == "saved" ? .green : status.state == "sending" ? ViewerView.blue : .orange)
+                if let reason = status.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
+            }
+
+            HStack {
+                Spacer()
+                if status?.state == "saved" {
+                    Button("完了") { dismiss() }.buttonStyle(.borderedProminent).tint(ViewerView.blue)
+                } else {
+                    if status?.state == "failed", let submission {
+                        Button("同じ記録を再送") { link.retryFamilyNote(operationID: submission.operationID) }
+                            .buttonStyle(.bordered)
+                    }
+                    Button("保存") { send() }
+                        .buttonStyle(.borderedProminent).tint(ViewerView.blue)
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.count > 20_000 ||
+                            voiceInput.isCapturing || voiceInput.isWaitingForResult || status?.state == "sending")
+                }
+            }
+        }
+        .padding(22)
+        .background(ViewerView.canvas)
+        .onAppear { if startWithVoice { voiceInput.start() } }
+        .onChange(of: voiceInput.sessions) { _, sessions in
+            let transcript = sessions.compactMap(\.originalText).filter { !$0.isEmpty }.joined(separator: "\n")
+            if !transcript.isEmpty, text == lastTranscript || text.isEmpty { text = transcript }
+            if !transcript.isEmpty { lastTranscript = transcript }
+        }
+        .onDisappear { if voiceInput.isCapturing || voiceInput.isWaitingForResult { voiceInput.cancel() } }
+    }
+
+    private var voiceStatusText: String {
+        switch voiceInput.phase {
+        case .idle: "待機中"
+        case .starting: "マイクを準備しています"
+        case .recording: "聞き取り中"
+        case .processing: "文字起こし中"
+        case .ready: "確認して編集できます"
+        case .failed: "音声入力を利用できません"
+        case .cancelled: "音声入力を停止しました"
+        }
+    }
+
+    private var audioLevelText: String {
+        switch voiceInput.phase {
+        case .recording: voiceInput.inputHasSignal ? "音量あり" : "音を待っています"
+        case .starting: "マイク接続中"
+        case .processing, .ready: "入力終了"
+        case .idle, .failed, .cancelled: "マイク入力なし"
+        }
+    }
+
+    private func statusLabel(_ status: ViewerEventStatus) -> String {
+        switch status.state {
+        case "sending": "iPhoneへ送信中"
+        case "saved": "iPhoneの観察記録に保存しました"
+        case "disconnected": "未接続のため未送信です。入力は保持しています"
+        case "failed": "保存を確認できません。入力を保持しています"
+        default: "送信結果は未確認です"
+        }
+    }
+
+    private func send() {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return }
+        if let submission, submission.body == body {
+            link.retryFamilyNote(operationID: submission.operationID)
+            return
+        }
+        let isVoice = voiceInput.sessions.contains { $0.originalText?.isEmpty == false }
+        let provenance = isVoice ? voiceInput.metadata(savedText: body, declaredInputter: target.subjectName) : nil
+        let next = LiveFamilyNoteSubmission(protocolVersion: LiveFamilyNoteSubmission.currentProtocolVersion,
+            operationID: UUID().uuidString.lowercased(), subjectID: target.subjectID, sessionID: target.sessionID,
+            capturedAtMs: link.currentCaptureClockMs(), body: body,
+            inputMethod: isVoice ? "microphone_voice_note" : "text", voiceTranscription: provenance)
+        submission = next
+        _ = link.sendFamilyNote(next)
+    }
+
+    private func close() {
+        if voiceInput.isCapturing || voiceInput.isWaitingForResult { voiceInput.cancel() }
+        dismiss()
+    }
 }
 
 /// いつもの範囲のメーター。横軸は z（−5〜+5）。±2 の間を薄い青灰の帯にし、今の値を点で置く

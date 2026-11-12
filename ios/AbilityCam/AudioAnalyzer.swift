@@ -2,6 +2,7 @@ import AVFoundation
 import Accelerate
 import CoreML
 import QuartzCore
+import Speech
 
 /// 音の設定（v1.10.2〜、記録の event audio_session）。打ち消し（エコーキャンセル）・自動の音量補正をしていないかを確かめるため
 struct AudioSessionSummary: Encodable {
@@ -11,59 +12,199 @@ struct AudioSessionSummary: Encodable {
     let otherAudioPlaying: Bool     // 始めたときに、ほかのアプリの音が鳴っていたか
     let mixWithOthers: Bool         // ほかのアプリの音と混ぜて鳴らせる設定か
     let inputGainSettable: Bool
+    let inputSampleRateHz: Double
+    let inputChannelCount: Int
     enum CodingKeys: String, CodingKey {
-        case category, mode, voiceProcessing = "voice_processing", otherAudioPlaying = "other_audio_playing", mixWithOthers = "mix_with_others", inputGainSettable = "input_gain_settable"
+        case category, mode, voiceProcessing = "voice_processing", otherAudioPlaying = "other_audio_playing", mixWithOthers = "mix_with_others", inputGainSettable = "input_gain_settable", inputSampleRateHz = "input_sample_rate_hz", inputChannelCount = "input_channel_count"
     }
 }
 
 /// マイクから音量と声の高さをその場で計算する。音声そのものは保存しない。
 final class AudioAnalyzer {
-    private(set) var sessionSummary = AudioSessionSummary(category: "", mode: "", voiceProcessing: false, otherAudioPlaying: false, mixWithOthers: false, inputGainSettable: false)
+    private(set) var sessionSummary = AudioSessionSummary(category: "", mode: "", voiceProcessing: false, otherAudioPlaying: false, mixWithOthers: false, inputGainSettable: false, inputSampleRateHz: 0, inputChannelCount: 0)
     struct Snapshot { var rmsDb: Float?; var f0Hz: Float?; var at: CFTimeInterval = 0 }   // at = 計算した時刻（CACurrentMediaTime）
 
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private var latest = Snapshot()
     private var pitch = PitchTracker()   // 音のスレッドの上でだけ触る
+    private var tapInstalled = false
+    private let transcriptionLock = NSLock()
+    private var transcriptionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var transcriptionTask: SFSpeechRecognitionTask?
+    private var transcriptionRecognizer: SFSpeechRecognizer?
+    private var transcriptionToken: UUID?
+    private var transcriptionHandler: ((String?, Bool, String?) -> Void)?
+    private var transcriptionOwnsEngine = false
+    private var transcriptionStartedAtMs: Int64?
 
-    var current: Snapshot { lock.lock(); defer { lock.unlock() }; return latest }
+    var current: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        let snapshot = latest
+        guard AudioLevelHistory.isMeasurementFresh(at: snapshot.at, now: CACurrentMediaTime(),
+                                                   staleAfter: Double(SpeakerCriteria.voiceGapS)) else {
+            return Snapshot()
+        }
+        return snapshot
+    }
+    var inputSourceID: String? {
+        AVAudioSession.sharedInstance().currentRoute.inputs.first.map { "\($0.portType.rawValue):\($0.uid)" }
+    }
 
     /// 映像のコマごと（約33ms）の声の大きさ（v1.9.1〜）。音の塊ごとに、その塊の始まりの時刻（epoch ms）と区切りごとの dB を渡す（音のスレッドから呼ぶ）。
     /// 口の開きとのタイミングを振り返りレポートで見るため（記録の type: "audio" の行）。音声そのものは保存しない
     var onBlocks: ((_ startMs: Int64, _ blockMs: Double, _ db: [Double]) -> Void)?
+    /// 直近のRMSと実測時刻（単調時計）を表示用へ渡す。音声そのものは渡さない。
+    var onLevel: ((_ at: CFTimeInterval, _ rmsDB: Float) -> Void)?
     /// 話者の区別（v1.10〜）。nil なら計算しない（設定「話者の区別を記録する」がオフ、またはモデルが無い）
     var speaker: SpeakerFeed?
+    var isRunning: Bool { engine.isRunning }
 
     func start() throws {
+        if engine.isRunning { return }
         let s = AVAudioSession.sharedInstance()
         let otherBefore = s.isOtherAudioPlaying
         try s.setCategory(.record, mode: .measurement)   // 自動の音量補正やノイズ除去を切る
         try s.setActive(true)
-        sessionSummary = AudioSessionSummary(category: s.category.rawValue, mode: s.mode.rawValue, voiceProcessing: engine.inputNode.isVoiceProcessingEnabled,
-                                             otherAudioPlaying: otherBefore, mixWithOthers: s.categoryOptions.contains(.mixWithOthers),
-                                             inputGainSettable: s.isInputGainSettable)
-
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        sessionSummary = AudioSessionSummary(category: s.category.rawValue, mode: s.mode.rawValue, voiceProcessing: input.isVoiceProcessingEnabled,
+                                             otherAudioPlaying: otherBefore, mixWithOthers: s.categoryOptions.contains(.mixWithOthers),
+                                             inputGainSettable: s.isInputGainSettable,
+                                             inputSampleRateHz: format.sampleRate, inputChannelCount: Int(format.channelCount))
         let sr = Float(format.sampleRate)
         pitch.reset()
+        guard !tapInstalled else { return }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, when in
             self?.analyze(buf, sampleRate: sr)
             self?.blocks(buf, sampleRate: sr, hostTime: when.hostTime)
+            self?.appendTranscriptionBuffer(buf)
             if let self, let sp = self.speaker {   // 声が出ているか：f0 がある、または声の大きさがしきい値以上（v1.10.2〜）
                 let c = self.current
                 sp.feed(buf, hostTime: when.hostTime, voiced: SpeakerMath.voiced(f0: c.f0Hz != nil, rmsDb: c.rmsDb), f0: c.f0Hz != nil)
             }
         }
-        try engine.start()
+        tapInstalled = true
+        do { try engine.start() }
+        catch { engine.inputNode.removeTap(onBus: 0); tapInstalled = false; throw error }
     }
 
     func stop() {
-        engine.inputNode.removeTap(onBus: 0)
+        abortTranscription(message: "音声入力が中断されました。文字入力へ切り替えるか、もう一度お試しください", stopOwnedEngine: false)
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         lock.lock(); latest = Snapshot(); lock.unlock()
     }
+
+    /// Uses the active Cam microphone tap when recording. Otherwise this same analyzer temporarily owns the tap.
+    /// Recognition requires on-device support; raw buffers are never written to disk or sent by this app.
+    func beginOnDeviceTranscription(update: @escaping (String?, Bool, String?) -> Void) async throws -> Int64 {
+        guard !transcriptionIsActive() else { throw AudioTranscriptionError.alreadyRunning }
+        let speechStatus: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+        }
+        guard !Task.isCancelled else { throw AudioTranscriptionError.cancelled }
+        guard speechStatus == .authorized else { throw AudioTranscriptionError.speechPermission }
+        guard await AVAudioApplication.requestRecordPermission() else { throw AudioTranscriptionError.microphonePermission }
+        guard !Task.isCancelled else { throw AudioTranscriptionError.cancelled }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP")) else { throw AudioTranscriptionError.localeUnavailable }
+        guard recognizer.isAvailable else { throw AudioTranscriptionError.recognizerUnavailable }
+        guard recognizer.supportsOnDeviceRecognition else { throw AudioTranscriptionError.onDeviceUnavailable }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        request.taskHint = .dictation
+        let token = UUID()
+        let ownsEngine = !engine.isRunning
+        let startedAt = Self.nowMs()
+        installTranscription(request: request, recognizer: recognizer, token: token,
+            handler: update, ownsEngine: ownsEngine, startedAt: startedAt)
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            self?.deliverTranscription(token: token, text: result?.bestTranscription.formattedString,
+                                       isFinal: result?.isFinal ?? false, error: error?.localizedDescription)
+        }
+        if !attachTranscriptionTask(task, token: token) { task.cancel() }
+        do {
+            if ownsEngine { try start() }
+        } catch {
+            abortTranscription(message: nil, stopOwnedEngine: false)
+            throw AudioTranscriptionError.inputUnavailable(error.localizedDescription)
+        }
+        return startedAt
+    }
+
+    @discardableResult
+    func finishOnDeviceTranscription() -> Int64 {
+        let request = transcriptionLock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
+            let request = transcriptionRequest
+            transcriptionRequest = nil
+            return request
+        }
+        request?.endAudio()
+        return Self.nowMs()
+    }
+
+    func cancelOnDeviceTranscription() { abortTranscription(message: nil, stopOwnedEngine: true) }
+
+    private func appendTranscriptionBuffer(_ buffer: AVAudioPCMBuffer) {
+        let request = transcriptionLock.withLock { transcriptionRequest }
+        request?.append(buffer)
+    }
+
+    private func deliverTranscription(token: UUID, text: String?, isFinal: Bool, error: String?) {
+        let delivery: (handler: ((String?, Bool, String?) -> Void)?, stopEngine: Bool)? = transcriptionLock.withLock {
+            guard transcriptionToken == token else { return nil }
+            let handler = transcriptionHandler
+            let terminal = isFinal || error != nil
+            let stopEngine = terminal && transcriptionOwnsEngine
+            if terminal {
+                transcriptionRequest = nil; transcriptionTask = nil; transcriptionRecognizer = nil
+                transcriptionToken = nil; transcriptionHandler = nil; transcriptionOwnsEngine = false; transcriptionStartedAtMs = nil
+            }
+            return (handler, stopEngine)
+        }
+        guard let delivery else { return }
+        let reportedError = error ?? (isFinal && (text?.isEmpty ?? true) ? "文字起こし結果がありません" : nil)
+        DispatchQueue.main.async { delivery.handler?(text, isFinal, reportedError) }
+        if delivery.stopEngine { stop() }
+    }
+
+    private func abortTranscription(message: String?, stopOwnedEngine: Bool) {
+        let state = transcriptionLock.withLock { () -> (SFSpeechRecognitionTask?, ((String?, Bool, String?) -> Void)?, UUID?, Bool) in
+            let state = (transcriptionTask, transcriptionHandler, transcriptionToken, stopOwnedEngine && transcriptionOwnsEngine)
+            transcriptionRequest = nil; transcriptionTask = nil; transcriptionRecognizer = nil
+            transcriptionToken = nil; transcriptionHandler = nil; transcriptionOwnsEngine = false; transcriptionStartedAtMs = nil
+            return state
+        }
+        state.0?.cancel()
+        if let message, state.2 != nil { DispatchQueue.main.async { state.1?(nil, false, message) } }
+        if state.3 { stop() }
+    }
+
+    private func transcriptionIsActive() -> Bool {
+        transcriptionLock.withLock { transcriptionToken != nil }
+    }
+
+    private func installTranscription(request: SFSpeechAudioBufferRecognitionRequest, recognizer: SFSpeechRecognizer,
+                                      token: UUID, handler: @escaping (String?, Bool, String?) -> Void,
+                                      ownsEngine: Bool, startedAt: Int64) {
+        transcriptionLock.withLock {
+            transcriptionRequest = request; transcriptionRecognizer = recognizer; transcriptionToken = token
+            transcriptionHandler = handler; transcriptionOwnsEngine = ownsEngine; transcriptionStartedAtMs = startedAt
+        }
+    }
+
+    private func attachTranscriptionTask(_ task: SFSpeechRecognitionTask, token: UUID) -> Bool {
+        transcriptionLock.withLock {
+            guard transcriptionToken == token else { return false }
+            transcriptionTask = task
+            return true
+        }
+    }
+
+    private static func nowMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
 
     /// 塊を約 1/30 秒ずつに区切って、それぞれの RMS（dB、0.1 に丸める）を求める
     private func blocks(_ buf: AVAudioPCMBuffer, sampleRate sr: Float, hostTime: UInt64) {
@@ -101,6 +242,24 @@ final class AudioAnalyzer {
         lock.lock()
         latest = Snapshot(rmsDb: (db * 10).rounded() / 10, f0Hz: f0.map { ($0 * 10).rounded() / 10 }, at: now)
         lock.unlock()
+        onLevel?(now, (db * 10).rounded() / 10)
+    }
+}
+
+enum AudioTranscriptionError: LocalizedError {
+    case alreadyRunning, cancelled, speechPermission, microphonePermission, localeUnavailable, recognizerUnavailable, onDeviceUnavailable
+    case inputUnavailable(String)
+    var errorDescription: String? {
+        switch self {
+        case .alreadyRunning: "音声入力がすでに動作中です"
+        case .cancelled: "音声入力をキャンセルしました"
+        case .speechPermission: "音声認識の許可がありません"
+        case .microphonePermission: "マイクの使用が許可されていません"
+        case .localeUnavailable: "日本語の音声認識を利用できません"
+        case .recognizerUnavailable: "音声認識を現在利用できません"
+        case .onDeviceUnavailable: "この端末では端末内の音声認識に対応していません。音声は外部へ送信せず、文字入力をご利用ください"
+        case .inputUnavailable(let reason): "マイク入力を開始できません：\(reason)"
+        }
     }
 }
 
@@ -183,7 +342,7 @@ final class SpeakerFeed {
 
     /// 埋め込みを求めた（音のスレッドではなく speaker のキュー）。endMs：使った声のまとまりの終わりの時刻（epoch ms）。
     /// calcMs は fbank とモデルの計算の合計。f0Ratio：そのまとまりで f0 が取れていた割合
-    var onEmbedding: ((_ endMs: Int64, _ spanS: Double, _ timing: SpeakerTiming, _ f0Ratio: Double?, _ embedding: [Float]) -> Void)?
+    var onEmbedding: ((_ endMs: Int64, _ endAt: CFTimeInterval, _ spanS: Double, _ timing: SpeakerTiming, _ f0Ratio: Double?, _ embedding: [Float]) -> Void)?
     /// モデルを用意した：どこで動かす予定か（Neural Engine / GPU / CPU の演算の数）・computeUnits・読み込みにかかった時間・前に読み込んだものか（v1.10.2〜、記録の event speaker_model）
     var onModel: ((_ plan: [String: Int]?, _ computeUnits: String, _ loadMs: Double?, _ cached: Bool) -> Void)?
     let qosName: String
@@ -237,7 +396,7 @@ final class SpeakerFeed {
             let t0 = CACurrentMediaTime()
             guard let e = emb.embed(window: job.window, spanS: job.span) else { return }
             let timing = SpeakerTiming(calcMs: (CACurrentMediaTime() - t0) * 1000, fbankMs: e.fbankMs, predictMs: e.predictMs, waitMs: (t0 - job.at) * 1000)
-            self.onEmbedding?(endMs, job.span, timing, job.f0Ratio, e.embedding)
+            self.onEmbedding?(endMs, endS, job.span, timing, job.f0Ratio, e.embedding)
         }
     }
 }

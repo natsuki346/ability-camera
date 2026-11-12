@@ -2,11 +2,14 @@ import Foundation
 
 /// リプレイの今の位置に出す出来事（場面・家族の印・いつもとの違い・顔の向き）
 struct ReplayEvent: Identifiable {
-    enum Kind { case scene, mark, diff, head }
+    enum Kind { case scene, mark, diff, head, savedObservation, coChange, speakerCandidate }
     let id = UUID()
     let t: Double            // epoch 秒
     let kind: Kind
     let text: String         // 「家族の印：不快」「眉を寄せる動きが、いつもより強い（8秒）」「顔の向き：右へ」
+    var startT: Double? = nil // 区間イベントの場合、終端 t とは別に対象区間の開始時刻
+    var candidatePersonID: String? = nil
+    var candidateKind: SpeakerCandidateKind? = nil
 }
 
 struct ReplayRun<V> {
@@ -15,11 +18,52 @@ struct ReplayRun<V> {
     let value: V
 }
 
+/// One saved camera-analysis sample, not a newly inferred emotional state.
+struct CamObservation: Identifiable {
+    let t: Double
+    let face: Bool
+    let rmsDB: Double?
+    let f0Hz: Double?
+    let voiceSelf: Bool?
+    let audioAvailable: Bool?
+    let yaw: Double?
+    let latencyMs: Double?
+    let processMs: Double?
+    let coefficients: [String: Double]
+    let geometry: [String: Double]
+    var id: Int64 { Int64((t * 1000).rounded()) }
+
+    var summary: String {
+        var parts = [face ? "顔を検出" : "顔未検出"]
+        if let yaw { parts.append("顔向き \(Int(yaw.rounded()))°（視線先ではありません）") }
+        if let rmsDB { parts.append("音量 \(String(format: "%.1f", rmsDB)) dBFS") }
+        if let f0Hz { parts.append("高さ \(Int(f0Hz.rounded())) Hz") }
+        if audioAvailable == false { parts.append("音声取得なし・中断") }
+        else if rmsDB == nil && f0Hz == nil { parts.append(audioAvailable == true ? "音声数値なし（音声活動なしとは判断できません）" : "音声の取得状態不明（発声なしとは判断できません）") }
+        if voiceSelf == true { parts.append("本人の声候補（既存判定）") }
+        else if voiceSelf == false { parts.append("本人ではない候補（既存判定）") }
+        else if rmsDB != nil || f0Hz != nil { parts.append("話者不明") }
+        if face {
+            let keys = ["browInnerUp", "browDownLeft", "browDownRight", "eyeBlinkLeft", "eyeBlinkRight", "eyeSquintLeft", "eyeSquintRight", "jawOpen", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight"]
+            let labels = ["眉上げ係数", "左眉下げ係数", "右眉下げ係数", "左まばたき係数", "右まばたき係数", "左目細め係数", "右目細め係数", "開口係数", "左口角係数", "右口角係数", "左口角下げ係数", "右口角下げ係数"]
+            let values = zip(keys, labels).compactMap { key, label in coefficients[key].map { "\(label) \(String(format: "%.2f", $0))" } }
+            if !values.isEmpty { parts.append("係数（筋緊張の直接計測ではありません）：" + values.joined(separator: "・")) }
+            for key in ["mouth_corner", "brow_eye_gap", "brow_inner_gap", "eye_open"] {
+                if let value = geometry[key] { parts.append("\(key) 点距離 \(String(format: "%.4f", value))") }
+            }
+        }
+        return parts.joined(separator: "・")
+    }
+}
+
 /// 記録のファイル（JSONL）から、リプレイに使うものを作る。映像は無いので、記録した表情の数値と顔の向きで顔の絵を動かす。
 /// 「いつもとの違い」は記録の baseline 行と、撮る側と同じ決まり（DiffEngine）で計算し直す。研究用の合計は作らない
 final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあとは変えない
     let id = UUID()
     let name: String
+    let recordingId: String       // started_at_ms。統合する別入力をこのCam記録に結び付ける端末内キー
+    let personId: String?         // header に保存された本人ID。不明な記録から推測しない
+    let analysisConfiguration: [String: FamilyJSONValue]
     let startT: Double               // 最初のコマ（epoch 秒）
     let endT: Double                 // 最後のコマ
     let camera: String?              // ヘッダの camera_label
@@ -67,6 +111,8 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
     let rawFace: [(t: Double, v: [Metric: Double])]
     /// 撮る側の change の行（v1.20〜、試すモードの「いつもとの違い」を撮る側と同じに数えるため）
     let changeRows: [(t: Double, keys: [String])]
+    /// Saved per-frame acquisition state, in capture-time order (separate from re-analysis).
+    let observations: [CamObservation]
 
     /// 標準偏差の下限の決め方（v1.18〜）。recorded：記録の baseline 行の std_floor（無ければ指標の下限）。defaults：いつも指標の下限。
     /// calibrated：その人の最大から、行ごとに決め直した下限（Calibration.floors。試すモードの「下限を変えた後」）
@@ -84,6 +130,7 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
         var frames: [[String: Any]] = []
         var baselines: [[String: Any]] = []
         var evs: [[String: Any]] = []
+        var speakerRows: [[String: Any]] = []
         var first = true
         for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
             // 途中で終了されて壊れた最後の行は飛ばす
@@ -95,6 +142,7 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
             case "frame": frames.append(o)
             case "baseline": baselines.append(o)
             case "event": evs.append(o)
+            case "speaker": speakerRows.append(o)
             case nil where o["face"] != nil: frames.append(o)
             default: break
             }
@@ -105,6 +153,30 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
         baselines.sort { (ms($0) ?? 0) < (ms($1) ?? 0) }
         evs = evs.filter { ms($0) != nil }.sorted { ms($0)! < ms($1)! }
         camera = header["camera_label"] as? String
+        recordingId = (header["started_at_ms"] as? NSNumber)?.stringValue ?? name
+        personId = header["person_id"] as? String
+        let configKeys = ["schema", "camera_label", "camera_orientation_version", "mirror_corrected", "direction_version", "f0_version",
+                          "f0_floor_db", "f0_range_hz", "f0_clarity_min"]
+        let config = header.filter { configKeys.contains($0.key) }
+        if let configData = try? JSONSerialization.data(withJSONObject: config),
+           let decoded = try? JSONDecoder().decode([String: FamilyJSONValue].self, from: configData) {
+            analysisConfiguration = decoded
+        } else {
+            analysisConfiguration = [:]
+        }
+        observations = frames.compactMap { row in
+            guard let time = ms(row) else { return nil }
+            return CamObservation(t: time, face: row["face"] as? Bool == true,
+                rmsDB: (row["rms_db"] as? NSNumber)?.doubleValue,
+                f0Hz: (row["f0_hz"] as? NSNumber)?.doubleValue,
+                voiceSelf: row["voice_self"] as? Bool,
+                audioAvailable: row["audio_available"] as? Bool,
+                yaw: (row["yaw_deg"] as? NSNumber)?.doubleValue,
+                latencyMs: (row["lat_ms"] as? NSNumber)?.doubleValue,
+                processMs: (row["proc_ms"] as? NSNumber)?.doubleValue,
+                coefficients: (row["bs"] as? [String: NSNumber])?.mapValues(\.doubleValue) ?? [:],
+                geometry: (row["geo"] as? [String: NSNumber])?.mapValues(\.doubleValue) ?? [:])
+        }
         // v1.6.1 までの記録（direction_version が無い）は、映像で見た右・左なので入れ替えて、本人から見た右・左にする（review.py と同じ）
         let flip: Double = FaceDirection.version(of: header) < 2 ? -1 : 1
 
@@ -284,7 +356,8 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
             let vs = recordedVoiceSelf[i] ?? computed
             if vs == true { selfS += i + 1 < n ? min(t[i + 1] - t[i], 1) : 0 }
             if vs == false { otherS += i + 1 < n ? min(t[i + 1] - t[i], 1) : 0 }
-            engine.add(DiffInput(t: t[i], face: face[i], yaw: yaw[i], faceValues: fv, blink: blink[i], voice: voice, voiceSelf: vs))
+            engine.add(DiffInput(t: t[i], face: face[i], yaw: yaw[i], faceValues: fv, blink: blink[i], voice: voice,
+                                 voiceSelf: vs, voiceAvailable: frames[i]["audio_available"] as? Bool))
             segs += engine.finished
             engine.finished = []
         }
@@ -339,8 +412,64 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
             case "head_turn":
                 let v = flip < 0 ? FaceDirection.swapSides(value ?? "") : (value ?? "")
                 list.append(ReplayEvent(t: et, kind: .head, text: "顔の向き：\(v)（\(FaceDirection.note)）"))
+            case "change":
+                let keys = e["value"] as? [String] ?? []
+                let labels = keys.map { key -> String in
+                    let name = key.split(separator: ":", maxSplits: 1).first.map(String.init) ?? key
+                    let direction = key.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init)
+                    let label = name == "voice_on" ? "発声候補（口元・F0、話者未確認）" : (Metric(rawValue: name)?.label ?? name)
+                    return label + (direction.map { "・\($0)" } ?? "")
+                }
+                if !labels.isEmpty { list.append(ReplayEvent(t: et, kind: .savedObservation, text: "当時保存した検出結果：" + labels.joined(separator: "、"))) }
+            case "voice_candidate_interval":
+                let start = ms(e, "start_ms") ?? et
+                let end = ms(e, "end_ms") ?? et
+                let duration = (e["duration_s"] as? NSNumber)?.doubleValue ?? max(0, end - start)
+                let state = e["value"] as? String ?? "unknown"
+                let ending = state == "interrupted" ? "・取得中断で区切り" : state == "recording_ended" ? "・観察終了で区切り" : state == "ended" ? "・終了" : "・状態不明"
+                list.append(ReplayEvent(t: start, kind: .savedObservation,
+                    text: "当時保存した発声候補区間（口元・F0、話者未確認）：\(String(format: "%.1f", duration))秒\(ending)", startT: start))
+            case "co_change":
+                let names = (e["metrics"] as? [String] ?? []).compactMap { Metric(rawValue: $0)?.label }
+                let duration = (e["duration_s"] as? NSNumber)?.doubleValue
+                let end = ms(e, "end_ms")
+                let suffix = duration.map { "・継続 \(String(format: "%.1f", $0))秒" } ?? ""
+                list.append(ReplayEvent(t: et, kind: .coChange,
+                    text: "当時保存した同時変化：\(names.isEmpty ? "指標不明" : names.joined(separator: "・"))\(suffix)" + (end.map { "・終了時刻 \(Int64(($0 * 1000).rounded())) ms" } ?? "")))
+            case "frame_gap", "camera_interrupted", "camera_interruption_ended", "audio_session":
+                let reason = e["reason"] as? String
+                let label = kind == "frame_gap" ? "カメラ解析の空き" : kind == "audio_session" ? "音声入力設定" : kind == "camera_interrupted" ? "カメラ入力停止" : "カメラ入力再開"
+                list.append(ReplayEvent(t: et, kind: .savedObservation, text: label + (reason.map { "：\($0)" } ?? "")))
+            case "camera":
+                let cameraName = (e["camera"] as? String) ?? (e["value"] as? String) ?? "不明"
+                let mirror = (e["mirror_corrected"] as? Bool).map { $0 ? "補正あり" : "補正なし" } ?? "補正情報不明"
+                let orientation = (e["camera_orientation_version"] as? NSNumber).map { "向き処理 v\($0.intValue)" } ?? "向き処理版不明"
+                list.append(ReplayEvent(t: et, kind: .savedObservation,
+                                        text: "カメラ切替：\(cameraName)・解析入力の左右\(mirror)・\(orientation)"))
             default: break
             }
+        }
+        // Show only labels stored at capture time. Older rows without a candidate label remain unlabeled; no replay reclassification.
+        for row in speakerRows {
+            guard let end = ms(row), let status = row["candidate_status"] as? String,
+                  let kindValue = row["candidate_kind"] as? String,
+                  let kind = SpeakerCandidateKind(rawValue: kindValue) else { continue }
+            let windowMs = (row["window_ms"] as? NSNumber)?.intValue ?? 0
+            let profile = row["candidate_person_id"] as? String
+            let label: String
+            switch kind {
+            case .subjectCandidate: label = "本人の声候補"
+            case .caregiverCandidate: label = "登録介助者の声候補" + (profile.map { "（プロフィールID \($0)）" } ?? "")
+            case .unknown: label = "話者不明・判定保留"
+            }
+            let state = status == "candidate" && kind != .unknown ? "当時保存した話者候補"
+                : status == "unknown" || kind == .unknown ? "当時保存した判定保留結果" : "当時保存した結果"
+            let source = row["candidate_input_source_id"] as? String ?? "入力元不明"
+            let acquisition = row["acquisition_status"] as? String ?? "取得状態不明"
+            let method = row["candidate_method"] as? String ?? "判定方法不明"
+            list.append(ReplayEvent(t: end, kind: .speakerCandidate,
+                text: "\(state)：\(label)・対象区間 \(String(format: "%.1f", Double(windowMs) / 1000))秒・入力元 \(source)・\(acquisition)・\(method)・\(row["model"] as? String ?? "モデル版不明")。候補表示で、識別精度は未検証です",
+                startT: end - Double(windowMs) / 1000, candidatePersonID: profile, candidateKind: kind))
         }
         for s in segments {
             list.append(ReplayEvent(t: s.startT, kind: .diff, text: "\(s.message)（\(Int(s.seconds.rounded()))秒）"))

@@ -8,7 +8,7 @@ enum SidebarPage: String, Hashable, Identifiable {
     var title: String {
         switch self {
         case .now: "いま"
-        case .history: "これまでの記録"
+        case .history: "記録を見る"
         case .settings: "設定"
         }
     }
@@ -22,11 +22,18 @@ enum SidebarPage: String, Hashable, Identifiable {
     }
 }
 
+struct SidebarAction {
+    let title: String
+    let systemImage: String
+    let perform: () -> Void
+}
+
 /// iPhone（幅が狭いとき）は左から出る引き出し、iPad・Mac（幅が広いとき）は NavigationSplitView のサイドバー。
 /// content には、引き出しを開く操作を渡す（サイドバーが見えているときは nil）
 struct SidebarShell<Content: View>: View {
     let pages: [SidebarPage]
     @Binding var page: SidebarPage
+    var menuAction: SidebarAction? = nil
     @ViewBuilder let content: (SidebarPage, (() -> Void)?) -> Content
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var drawer = false
@@ -36,8 +43,16 @@ struct SidebarShell<Content: View>: View {
     var body: some View {
         if sizeClass == .regular {
             NavigationSplitView {
-                List(pages, selection: Binding<SidebarPage?>(get: { page }, set: { if let p = $0 { page = p } })) { p in
-                    Label(p.title, systemImage: p.icon).tag(p)
+                List(selection: Binding<SidebarPage?>(get: { page }, set: { if let p = $0 { page = p } })) {
+                    ForEach(pages) { p in Label(p.title, systemImage: p.icon).tag(p) }
+                    if let menuAction {
+                        Button {
+                            menuAction.perform()
+                            close()
+                        } label: {
+                            Label(menuAction.title, systemImage: menuAction.systemImage)
+                        }
+                    }
                 }
                 .navigationTitle("Ability Cam")
             } detail: {
@@ -72,6 +87,18 @@ struct SidebarShell<Content: View>: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 16).padding(.vertical, 12)
                         .background(page == p ? ContentView.paleSlate : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(ContentView.navy)
+                .padding(.horizontal, 8)
+            }
+            if let menuAction {
+                Button(action: menuAction.perform) {
+                    Label(menuAction.title, systemImage: menuAction.systemImage)
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -123,36 +150,81 @@ struct CameraShell: View {
     @StateObject private var model = AnalysisModel()
     @ObservedObject private var people = PersonStore.shared
     @State private var page = SidebarPage.now
+    @State private var liveFamilyNoteTarget: LiveFamilyNoteTarget?
+    @State private var liveFamilyNoteStartsWithVoice = false
+    @State private var confirmEnd = false
     @AppStorage("cameraLens") private var cameraLens = CameraLens.wide.rawValue
     @AppStorage("baselineSeconds") private var baselineSeconds = AnalysisModel.defaultBaselineSeconds
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        SidebarShell(pages: [.now, .history, .settings], page: $page) { p, menu in
+        SidebarShell(pages: [.now, .history, .settings], page: $page,
+                     menuAction: SidebarAction(title: "観察を終了", systemImage: "stop.circle") { confirmEnd = true }) { p, menu in
             switch p {
             case .now:
                 // 開いたら、人を選んでから記録を始める（v1.11〜）
                 if people.awaitingPerson && !model.running {
-                    PersonStartView(model: model)   // v1.11.1〜：映像と大きなボタンの最初の画面
+                    PersonStartView(model: model, openHistory: { page = .history },
+                                    audioAnalyzer: model.audioForFamilyNotes)   // 記録終了後の確認もここに表示
                 } else {
-                    ContentView(model: model, openMenu: menu)
+                    ContentView(model: model, openMenu: menu, openHistory: { page = .history },
+                                openLiveFamilyNote: { target, voice in
+                                    liveFamilyNoteStartsWithVoice = voice
+                                    liveFamilyNoteTarget = target
+                                })
                 }
-            case .history: CameraHistoryView(sessions: model.sessions, openMenu: menu)
+            case .history: CameraHistoryView(sessions: model.sessions, openMenu: menu, audioAnalyzer: model.audioForFamilyNotes)
             case .settings: SettingsView(link: model.link, inSidebar: true, openMenu: menu,
                                          startCues: { page = .now; model.startCues() })   // 試すモードは「いま」で出す（v1.18〜）
             }
         }
+        .overlay {
+            if let target = liveFamilyNoteTarget {
+                GeometryReader { geometry in
+                    ZStack {
+                        Color.black.opacity(0.28).ignoresSafeArea()
+                        FamilyNoteEditorSheet(record: target.record, sourceURL: target.sourceURL,
+                            audioAnalyzer: model.audioForFamilyNotes,
+                            latestObservedFrame: { model.latestObservedFrameMs(for: target.record.observationReference?.recordingId ?? "") },
+                            compactLiveMode: true, startWithVoice: liveFamilyNoteStartsWithVoice,
+                            centeredLiveCard: true,
+                            liveModel: model,
+                            onClose: { liveFamilyNoteTarget = nil }) { record in
+                                model.familyRecordWasSaved(record)
+                            }
+                            .frame(maxWidth: 460, maxHeight: min(geometry.size.height - 32, 660))
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(ContentView.navy.opacity(0.2), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.2), radius: 18, y: 8)
+                            .padding(16)
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                }
+                .zIndex(2)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: liveFamilyNoteTarget?.id)
+        .confirmationDialog("観察を終了しますか？", isPresented: $confirmEnd, titleVisibility: .visible) {
+            Button("観察を終了", role: .destructive) { model.endRecording() }
+            Button("続ける", role: .cancel) {}
+        } message: { Text("記録を確定し、対象者を選ぶ画面に戻ります") }
         .onChange(of: cameraLens) { model.applyLens() }   // 設定で広角／超広角を変えた
         .onChange(of: baselineSeconds) { model.applyBaselineLength() }   // 設定で普段の長さを変えた
         .onDisappear { model.shutdown() }   // 役割を「見る側」に変えた
         // アプリが終わる（上にスワイプして閉じた・裏で時間が尽きた）ときも、記録を閉じて要約する（v1.10.3〜。登録の途中の final の行も書く）
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in model.shutdown() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            model.shutdown(endReason: "termination_requested")
+        }
         // 話者の区別のモデルを、アプリを開いたときに1回だけ読み込む（v1.10.3〜。設定がオンのときだけ）
         .onAppear { if UserDefaults.standard.bool(forKey: "speakerRecord") { SpeakerModelStore.shared.preload() } }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active: model.writeAppState("active"); Task { await model.appBecameActive() }   // 開いたら記録（新しいセッション、5秒以内なら同じセッション）
-            case .background: model.appEnteredBackground()          // 裏に回ったら止めて、整理する
+            case .background:
+                NotificationCenter.default.post(name: .abilityCamWillFinalizeBackground, object: nil)
+                model.appEnteredBackground()          // 実際に裏へ移ったときだけ停止・確定する
             // コントロールセンター・通知・App スイッチャーなど（v1.19〜）：止めない（カメラは動いたまま。止まるならカメラの割り込みとして記録される）
             case .inactive: model.writeAppState("inactive")
             @unknown default: break
@@ -171,7 +243,7 @@ struct ViewerShell: View {
     var body: some View {
         SidebarShell(pages: [.now, .history, .settings], page: $page) { p, menu in
             switch p {
-            case .now: ViewerView(link: link, openMenu: menu)
+            case .now: ViewerView(link: link, openMenu: menu, openHistory: { page = .history })
             case .history: OpenedRecordsView(opened: $opened, openMenu: menu)
             case .settings: SettingsView(inSidebar: true, openMenu: menu)
             }

@@ -12,6 +12,7 @@ import Foundation
 /// v1.10〜v1.10.1 の Fluid Inference の変換（10秒×3行、fbank もモデルの中）は、iPhone で約210ms かかり、Neural Engine で動いていなかった（docs/validation-log.md）
 enum SpeakerCriteria {
     static let model = "wespeaker-r34lm-3s-fp16-v2"         // 記録のヘッダ・行に書く版。モデルを替えたら変える（前の登録は使わない）
+    static let extractionMethod = "kaldi-fbank-80-wespeaker-resnet34-lm-coreml"
     static let resourceName = "wespeaker_3s"
     static let sampleRate = 16_000
     static let windowSamples = 48_000                       // モデルの入力（3秒、固定）
@@ -154,9 +155,11 @@ struct SpeakerEnrollment: Codable, Equatable {
     var spread: Double?             // まとまりどうしの似ている度合いのばらつき（1 − 平均との似ている度合い の平均）
     var consentBy: String           // 登録に同意した人（名前。この端末の中だけ）
     var consentMs: Int64
+    var role: SpeakerRegistrationRole?
+    var extractionMethod: String?
 
     enum CodingKeys: String, CodingKey {
-        case model, embedding, n, validS = "valid_s", savedMs = "saved_ms", spread, consentBy = "consent_by", consentMs = "consent_ms"
+        case model, embedding, n, validS = "valid_s", savedMs = "saved_ms", spread, consentBy = "consent_by", consentMs = "consent_ms", role, extractionMethod = "extraction_method"
     }
 }
 
@@ -170,9 +173,11 @@ struct SpeakerEnrollPartial: Codable, Equatable {
     var consentBy: String
     var consentMs: Int64
     var spreadSum = 0.0             // 足した埋め込みと、その時点の平均との似ている度合いのずれの合計（ばらつきの目安）
+    var role: SpeakerRegistrationRole?
+    var extractionMethod: String?
 
     enum CodingKeys: String, CodingKey {
-        case model, sum, embeddings, validS = "valid_s", startedMs = "started_ms", consentBy = "consent_by", consentMs = "consent_ms", spreadSum = "spread_sum"
+        case model, sum, embeddings, validS = "valid_s", startedMs = "started_ms", consentBy = "consent_by", consentMs = "consent_ms", spreadSum = "spread_sum", role, extractionMethod = "extraction_method"
     }
 
     func expired(now: Int64) -> Bool { Double(now - startedMs) / 86_400_000 >= SpeakerCriteria.enrollMaxAgeDays }
@@ -230,7 +235,7 @@ enum SpeakerMath {
     static func finish(_ p: SpeakerEnrollPartial, now: Int64) -> SpeakerEnrollment {
         SpeakerEnrollment(model: p.model, embedding: normalized(p.sum), n: p.embeddings, validS: (p.validS * 10).rounded() / 10,
                           savedMs: now, spread: p.embeddings > 1 ? (p.spreadSum / Double(p.embeddings - 1) * 1000).rounded() / 1000 : nil,
-                          consentBy: p.consentBy, consentMs: p.consentMs)
+                          consentBy: p.consentBy, consentMs: p.consentMs, role: p.role, extractionMethod: p.extractionMethod)
     }
 
     /// モデルの「使うフレームの重み」：3秒の窓の終わりから spanS 秒のフレームに 1

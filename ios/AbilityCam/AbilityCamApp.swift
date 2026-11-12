@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct AbilityCamApp: App {
@@ -16,16 +17,30 @@ enum Role: String, CaseIterable, Identifiable {
         self == .camera ? "iPhone を胸に着けて、表情と声を記録します"
                         : "iPad や Mac で、撮る側の顔の絵といつもとの違いをその場で見ます（何も保存しません）"
     }
+
+    static func availableRoles(isPhone: Bool, viewerEnabled: Bool = AppFeatureFlags.viewerEnabled) -> [Role] {
+        allCases.filter { RoleAvailability.isAvailable(role: $0.rawValue, isPhone: isPhone, viewerEnabled: viewerEnabled) }
+    }
 }
 
 struct RootView: View {
     @AppStorage("role") private var role = ""
+    private var effectiveRole: Role? {
+        let effectiveValue = RoleAvailability.effectiveRole(rawValue: role,
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone)
+        return effectiveValue.flatMap(Role.init(rawValue:))
+    }
 
     var body: some View {
-        switch Role(rawValue: role) {
-        case .camera: CameraShell()
-        case .viewer: ViewerShell()
-        case nil: RoleSelectView { role = $0.rawValue }
+        Group {
+            switch effectiveRole {
+            case .camera: CameraShell()
+            case .viewer: ViewerShell()
+            case nil: RoleSelectView { role = $0.rawValue }
+            }
+        }
+        .onAppear {
+            if let effectiveRole, role != effectiveRole.rawValue { role = effectiveRole.rawValue }
         }
     }
 }
@@ -38,7 +53,7 @@ struct RoleSelectView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("この端末の役割を選んでください").font(.title2.bold())
             Text("あとから設定で変えられます").foregroundStyle(.secondary)
-            ForEach([suggested] + Role.allCases.filter { $0 != suggested }) { r in
+            ForEach([suggested] + Role.availableRoles(isPhone: UIDevice.current.userInterfaceIdiom == .phone).filter { $0 != suggested }) { r in
                 Button { choose(r) } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(r.title).font(.title3.bold())
@@ -80,13 +95,19 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Picker("役割", selection: $role) {
-                        ForEach(Role.allCases) { Text($0.title).tag($0.rawValue) }
+                if Role.availableRoles(isPhone: UIDevice.current.userInterfaceIdiom == .phone).count > 1 {
+                    Section {
+                        Picker("役割", selection: Binding(get: { role }, set: { selected in
+                            guard let selectedRole = Role(rawValue: selected),
+                                  Role.availableRoles(isPhone: UIDevice.current.userInterfaceIdiom == .phone).contains(selectedRole) else { return }
+                            role = selected
+                        })) {
+                            ForEach(Role.availableRoles(isPhone: UIDevice.current.userInterfaceIdiom == .phone)) { Text($0.title).tag($0.rawValue) }
+                        }
+                        .pickerStyle(.segmented)
+                    } header: { Text("この端末の役割") } footer: {
+                        Text("撮る側から見る側に変えると、今の記録を閉じて整理します")
                     }
-                    .pickerStyle(.segmented)
-                } header: { Text("この端末の役割") } footer: {
-                    Text("撮る側から見る側に変えると、今の記録を閉じて整理します")
                 }
                 Section {
                     TextField(UIDevice.current.name, text: $deviceName)

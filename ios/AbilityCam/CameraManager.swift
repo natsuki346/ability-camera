@@ -38,8 +38,8 @@ enum CameraLens: String, CaseIterable, Identifiable {
 /// - 解析に渡す映像の回転は、カメラの組み替え（入力の付け替え）が終わってから決める（v1.5 は組み替えの途中で決めていて、前面に替えたとき効いていなかった）
 /// - 背面は今まで通り 90°（縦持ち）。前面は RotationCoordinator が出す、水平を保つ角度
 /// - 届いた映像が横長なら、もう一度回転を決め直す
-/// - 左右反転（鏡）は、解析とプレビューで同じにする（どちらもカメラの初めの設定のまま、プレビューを解析に合わせる）。
-///   解析に渡す映像が鏡なら、FaceAnalyzer が記録の値（左右の表情・yaw・roll・顔の枠・鍵となる点）を背面と同じ意味に直す
+/// - 解析入力の左右反転は capture output の設定値を読む。前面カメラのローカルプレビューだけは鏡表示にでき、保存値は変更しない。
+///   FaceAnalyzer が解析入力の鏡を記録値の座標へ直す。プレビュー網目は表示側の鏡変換に合わせる
 final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     enum CameraError: LocalizedError {
         case noCamera
@@ -59,15 +59,14 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     /// 解析に渡す映像の回転（度）
     private(set) var rotationAngle: CGFloat = 90
     static let orientationVersion = 2
-    /// 映像の向き・鏡が決まったとき（main スレッド）
-    var onOrientation: ((_ mirrored: Bool) -> Void)?
     private var coordinator: AVCaptureDevice.RotationCoordinator?
     private var coordinatorObservation: NSKeyValueObservation?
     private var lastLandscapeFix: CFTimeInterval = 0
     private let previews = NSHashTable<AVCaptureVideoPreviewLayer>.weakObjects()
+    private var previewMirrorPreferences: [ObjectIdentifier: Bool] = [:]
 
     /// カメラのスレッドから呼ばれる
-    var onFrame: ((CMSampleBuffer) -> Void)?
+    var onFrame: ((CMSampleBuffer, Bool) -> Void)?
 
     // コマが来なくなった理由を見分けるため（v1.19〜、記録の frame_gap）
     private let countLock = NSLock()
@@ -185,19 +184,20 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             rotationAngle = angle
         }
         analysisMirrored = c.isVideoMirroringSupported && c.isVideoMirrored
-        for p in previews.allObjects { matchPreview(p) }
-        let m = analysisMirrored
-        if Thread.isMainThread { onOrientation?(m) } else { DispatchQueue.main.async { self.onOrientation?(m) } }
+        for p in previews.allObjects {
+            matchPreview(p, mirrored: previewMirrorPreferences[ObjectIdentifier(p)] ?? analysisMirrored)
+        }
     }
 
-    /// プレビューの回転と鏡を、解析に渡す映像と同じにする（網目が顔に重なるように）
-    func matchPreview(_ layer: AVCaptureVideoPreviewLayer) {
+    /// プレビューの回転を解析入力に合わせ、画面ごとに指定された表示鏡を適用する。
+    func matchPreview(_ layer: AVCaptureVideoPreviewLayer, mirrored: Bool) {
         previews.add(layer)
+        previewMirrorPreferences[ObjectIdentifier(layer)] = mirrored
         guard let c = layer.connection else { return }
         if c.isVideoRotationAngleSupported(rotationAngle), c.videoRotationAngle != rotationAngle { c.videoRotationAngle = rotationAngle }
         if c.isVideoMirroringSupported {
             if c.automaticallyAdjustsVideoMirroring { c.automaticallyAdjustsVideoMirroring = false }
-            if c.isVideoMirrored != analysisMirrored { c.isVideoMirrored = analysisMirrored }
+            if c.isVideoMirrored != mirrored { c.isVideoMirrored = mirrored }
         }
     }
 
@@ -215,7 +215,9 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         countLock.lock(); delivered += 1; countLock.unlock()
-        onFrame?(sampleBuffer)
+        // Carry the connection's actual mirroring with this exact sample. A
+        // camera switch can happen while the analyzer still has older frames.
+        onFrame?(sampleBuffer, connection.isVideoMirrored)
     }
 
     /// カメラがコマを捨てた（alwaysDiscardsLateVideoFrames で遅れたコマ・バッファが足りない など。v1.19〜）

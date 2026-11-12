@@ -14,6 +14,68 @@ enum FaceDirection {
     static func swapSides(_ s: String) -> String {
         String(s.map { $0 == "右" ? "左" : $0 == "左" ? "右" : $0 })
     }
+
+    /// Convert a Face Landmarker pose from image coordinates into the stored
+    /// person-relative convention (right yaw/roll is positive). Mirroring is
+    /// an input property captured for the individual submitted frame.
+    static func personRelativePose(yaw: Double, pitch: Double, roll: Double,
+                                   analysisMirrored: Bool) -> (yaw: Double, pitch: Double, roll: Double) {
+        let sign = analysisMirrored ? 1.0 : -1.0
+        return (yaw * sign, pitch, roll * sign)
+    }
+
+    /// Blendshape Left/Right labels follow the unmirrored image convention.
+    /// Swap them only when the analyzed pixels themselves were mirrored.
+    static func personRelativeBlendshapes(_ values: [String: Float],
+                                          analysisMirrored: Bool) -> [String: Float] {
+        guard analysisMirrored else { return values }
+        var result: [String: Float] = [:]
+        for (key, value) in values {
+            if key.hasSuffix("Left") { result[String(key.dropLast(4)) + "Right"] = value }
+            else if key.hasSuffix("Right") { result[String(key.dropLast(5)) + "Left"] = value }
+            else { result[key] = value }
+        }
+        return result
+    }
+}
+
+/// 保存した表情基準を別カメラで使うときの座標互換性。
+/// 過去の人物プロフィールにはこの版情報が無いため、別カメラへの転用は許可しない。
+enum FaceBaselineCameraCompatibility {
+    struct Candidate {
+        let camera: String
+        let faceDirectionVersion: Int?
+        let cameraOrientationVersion: Int?
+        let savedMs: Int64
+    }
+
+    static func select(from candidates: [Candidate], targetCamera: String,
+                       faceDirectionVersion: Int, cameraOrientationVersion: Int) -> Candidate? {
+        if let exact = candidates.first(where: { $0.camera == targetCamera }) {
+            let legacyUnknown = exact.faceDirectionVersion == nil && exact.cameraOrientationVersion == nil
+            let currentCoordinateContract = exact.faceDirectionVersion == faceDirectionVersion &&
+                exact.cameraOrientationVersion == cameraOrientationVersion
+            return legacyUnknown || currentCoordinateContract ? exact : nil
+        }
+        return crossCameraSource(from: candidates, targetCamera: targetCamera,
+                                 faceDirectionVersion: faceDirectionVersion,
+                                 cameraOrientationVersion: cameraOrientationVersion)
+    }
+
+    static func crossCameraSource(from candidates: [Candidate], targetCamera: String,
+                                  faceDirectionVersion: Int, cameraOrientationVersion: Int) -> Candidate? {
+        candidates
+            .filter {
+                $0.camera != targetCamera &&
+                $0.faceDirectionVersion == faceDirectionVersion &&
+                $0.cameraOrientationVersion == cameraOrientationVersion
+            }
+            .sorted {
+                if $0.savedMs != $1.savedMs { return $0.savedMs > $1.savedMs }
+                return $0.camera < $1.camera
+            }
+            .first
+    }
 }
 
 /// 顔の向きの段（見る側の「時間の流れ」と、記録の head_turn）。状態の名前ではなく、向きの事実だけ

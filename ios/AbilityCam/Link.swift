@@ -36,12 +36,24 @@ struct LiveState: Codable {
     var otherVoice: Bool?             // 本人以外の声（と言えない声）だけが入っている
     // v1.6.2〜
     var directionVersion: Int?        // 顔の向きの左右（v1.7.1〜は 2：本人から見て。古い撮る側は nil で、見る側が入れ替える）
-    var voiceOn: Bool?                // 声が出た（v1.7〜）：本人の声のまとまりが続いているか（記録していない・古い撮る側では nil）。秒数は diffs の voice_on
+    var voiceOn: Bool?                // 口元・F0による発声候補のまとまりが続いているか（記録していない・古い撮る側では nil）。音量活動・話者照合とは別
     var voiceWait: String?            // 声の普段の進み具合が増えない理由（「声の高さが取れていません」など。集めていない・古い撮る側では nil）
     var personName: String? = nil     // 記録している人の名前（v1.11〜。記録していない・古い撮る側では nil。記録のファイルには書かない）
     // v1.13〜
     var markDetails: [String: [String]]? = nil   // 家族の印の詳しい中身の選択肢（記録している人のもの。{"快": [...], "不快": [...]}。家族の言葉）
     var pastMarks: [LivePastMark]? = nil         // 前に同じ組み合わせのとき、家族が付けた印（今「いつもとの違い」が出ているときだけ）
+    // Optional monitor fields. Older senders omit these and remain decodable.
+    var sessionID: String? = nil
+    var subjectID: String? = nil
+    var rmsAtMs: Int64? = nil
+    var activeChanges: [LiveChangeRecord]? = nil
+    var speakerEnabled: Bool? = nil
+    var defaultBaselineID: String? = nil
+    var baselineSource: String? = nil
+    var baselineLoaded: Bool? = nil
+    var baselineStatus: String? = nil
+    var cameraPosition: String? = nil
+    var faceAcquisitionStatus: String? = nil
 }
 
 /// いつもとの違い1つ
@@ -57,6 +69,9 @@ struct LiveBaseline: Codable {
     let startedMs: Int64
     let tMs: Int64
     let metrics: [String: BaselineRecord.Stat]   // 指標ごとの n / mean / std / insufficient（std は下限をかける前）
+    var baselineID: String? = nil
+    var personID: String? = nil
+    var source: String? = nil
 }
 
 /// 家族の印・場面（t_ms は撮る側の時計）
@@ -68,11 +83,13 @@ struct LiveEvent: Codable, Identifiable {
     var by: String?                   // 見る側で押したときは、その端末の名前
     var detail: String?               // mark：家族の印の詳しい中身（v1.13〜）
     var head: String?                 // head_turn：新しい向き（HeadState）
+    var operationID: String? = nil    // viewer_event: stable retry/deduplication key
+    var sessionID: String? = nil      // viewer_event: capture target fixed when the button was pressed
 }
 
 /// 1通の中身（JSON）。映像だけは JSON にせず、先頭 1 バイト 0xFF の後ろに JPEG を付けて送る
 struct Wire: Codable {
-    var kind: String                  // state / event / baseline / head_turns / viewer_event / ping / pong / grant / bye / revoked
+    var kind: String                  // state / event / baseline / head_turns / profile / speaker_candidate / change / viewer_event / viewer_receipt / ping / pong / grant / bye / revoked
     var state: LiveState?
     var baseline: LiveBaseline?       // baseline：nil なら「普段はまだ無い（記録中）」
     var event: LiveEvent?
@@ -82,6 +99,12 @@ struct Wire: Codable {
     var cameraID: String?
     var clockCorrected: Bool?         // viewer_event：時計のずれを直した時刻か
     var headTurns: [LiveEvent]?       // head_turns：このセッションの直近5件の head_turn（古い順。v0.8.1〜）
+    var profileRoster: LiveProfileRoster? = nil
+    var speakerCandidate: LiveSpeakerCandidate? = nil
+    var changes: [LiveChangeRecord]? = nil
+    var receipt: LiveEventReceipt? = nil
+    var viewerID: String? = nil
+    var familyNote: LiveFamilyNoteSubmission? = nil
 }
 
 /// 見る側から申し込むときに付けるもの
@@ -181,8 +204,49 @@ final class CameraLink: NSObject, ObservableObject, MCNearbyServiceAdvertiserDel
         headTurns = Array((headTurns + [e]).suffix(Self.headTurnKeep))
     }
 
+    func updateProfileRoster(_ roster: LiveProfileRoster) {
+        guard profileRoster != roster else { return }
+        profileRoster = roster
+        send(Wire(kind: "profile", profileRoster: roster))
+    }
+
+    func sendSpeakerCandidate(_ candidate: LiveSpeakerCandidate) {
+        send(Wire(kind: "speaker_candidate", speakerCandidate: candidate))
+    }
+
+    func sendChange(_ change: LiveChangeRecord) {
+        if let previous = recentChangeHistory.last, previous.sessionID != change.sessionID {
+            recentChangeHistory.removeAll()
+        }
+        if !recentChangeHistory.contains(where: { $0.id == change.id }) {
+            recentChangeHistory.append(change)
+            if recentChangeHistory.count > 24 { recentChangeHistory.removeFirst(recentChangeHistory.count - 24) }
+        }
+        send(Wire(kind: "change", changes: [change]))
+    }
+
+    func sendReceipt(_ receipt: LiveEventReceipt, toViewerID viewerID: String?) {
+        let targets = sessions.filter { peer, _ in viewerID == nil || self.viewerIDs[peer] == viewerID }.map(\.value)
+        send(Wire(kind: "viewer_receipt", receipt: receipt), to: targets)
+    }
+
+    private func send(_ wire: Wire, to targets: [MCSession]? = nil) {
+        let destination = targets ?? Array(sessions.values)
+        guard !destination.isEmpty else { return }
+        sendQueue.async { [weak self] in
+            guard let self, let data = try? self.encoder.encode(wire) else { return }
+            for session in destination where !session.connectedPeers.isEmpty {
+                try? session.send(data, toPeers: session.connectedPeers, with: .reliable)
+            }
+        }
+    }
+
     /// 見る側で付けた印・場面（main で呼ぶ）。名前は撮る側から見えている、その端末の名前
     var onViewerEvent: ((LiveEvent, String, Bool) -> Void)?
+    var onViewerEventWithID: ((LiveEvent, String, Bool, String?) -> Void)?
+    var onViewerFamilyNote: ((LiveFamilyNoteSubmission, String, String?) -> Void)?
+    private(set) var profileRoster: LiveProfileRoster?
+    private var recentChangeHistory: [LiveChangeRecord] = []
 
     let cameraID = LinkConfig.persistentID("cameraID")
     private var me: MCPeerID?
@@ -353,6 +417,8 @@ final class CameraLink: NSObject, ObservableObject, MCNearbyServiceAdvertiserDel
                 }
                 self.sendBaseline(to: [session])
                 self.sendHeadTurns(to: [session])
+                if let roster = self.profileRoster { self.send(Wire(kind: "profile", profileRoster: roster), to: [session]) }
+                if !self.recentChangeHistory.isEmpty { self.send(Wire(kind: "change", changes: self.recentChangeHistory), to: [session]) }
             case .notConnected:
                 if self.noticeSessions[peerID] === session { self.noticeSessions[peerID] = nil; return }
                 if self.sessions[peerID] === session { self.sessions[peerID] = nil; self.viewerIDs[peerID] = nil }
@@ -374,6 +440,13 @@ final class CameraLink: NSObject, ObservableObject, MCNearbyServiceAdvertiserDel
             DispatchQueue.main.async {
                 guard self.sessions[peerID] === session else { return }
                 self.onViewerEvent?(e, peerID.displayName, w.clockCorrected ?? false)
+                self.onViewerEventWithID?(e, peerID.displayName, w.clockCorrected ?? false, w.viewerID)
+            }
+        case "viewer_family_note":
+            guard let note = w.familyNote else { return }
+            DispatchQueue.main.async {
+                guard self.sessions[peerID] === session else { return }
+                self.onViewerFamilyNote?(note, peerID.displayName, w.viewerID)
             }
         default: break
         }
@@ -427,6 +500,16 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
     @Published private(set) var scenes: [Run<String>] = []
     @Published private(set) var heads: [Run<HeadState>] = []   // 顔の向きの段（撮る側で0.5秒続いて決まった向き）
     @Published private(set) var baseline: LiveBaseline?    // 撮る側の普段（いつもの範囲を描く）
+    @Published private(set) var profileRoster: LiveProfileRoster?
+    private var profileRostersBySession: [String: LiveProfileRoster] = [:]
+    @Published private(set) var speakerCandidates: [LiveSpeakerCandidate] = []
+    @Published private(set) var activeChanges: [LiveChangeRecord] = []
+    @Published private(set) var endedChanges: [LiveChangeRecord] = []
+    private var terminalChangeIDs: Set<String> = []
+    @Published private(set) var audioLevelHistory = AudioLevelHistory()
+    @Published private(set) var latestEventStatus: ViewerEventStatus?
+    @Published private(set) var eventStatuses: [String: ViewerEventStatus] = [:]
+    @Published private(set) var familyNoteStatuses: [String: ViewerEventStatus] = [:]
     @Published private(set) var video: UIImage?
     @Published private(set) var videoAt: Date?
     @Published var notice: String?
@@ -444,7 +527,21 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
     private var retryDelay = 0.0                  // 2, 4, 8, 16, 30, 30… 秒
     private var clock: [(rtt: Int64, offset: Double)] = []   // 撮る側の時計 − こちらの時計
     private var historyCameraID: String?          // 時間の流れを貯めている撮る側（別の撮る側につないだら消す）
+    private var currentSessionID: String?
+    private var pendingViewerEvents: [String: (cameraID: String, event: LiveEvent)] = [:]
+    private var pendingFamilyNotes: [String: PendingLiveFamilyNote] = PendingLiveFamilyNoteStore.load()
+    private var latestOperationID: String?
     private let decoder = JSONDecoder()
+
+    override init() {
+        super.init()
+        for pending in pendingFamilyNotes.values {
+            let note = pending.submission
+            familyNoteStatuses[note.operationID] = ViewerEventStatus(operationID: note.operationID,
+                tMs: note.capturedAtMs, kind: "family_note", value: "", state: "unknown",
+                reason: "前回の送信結果は未確認です。対象セッション接続後に再送できます")
+        }
+    }
 
     private var tokens: [String: String] {   // 撮る側の ID → 合言葉
         get { UserDefaults.standard.dictionary(forKey: "viewerTokens") as? [String: String] ?? [:] }
@@ -472,6 +569,18 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
         found = []; cameraIDs = [:]
         status = .searching
         video = nil
+        clearCurrentMonitorMetadata()
+    }
+
+    private func clearCurrentMonitorMetadata() {
+        profileRoster = nil
+        profileRostersBySession = [:]
+        currentSessionID = nil
+        speakerCandidates = []
+        activeChanges = []
+        endedChanges = []
+        terminalChangeIDs = []
+        audioLevelHistory = AudioLevelHistory()
     }
 
     /// 手で申し込む（前に「送らない」だった撮る側・取り消された撮る側にも）
@@ -498,10 +607,144 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
     func sendEvent(kind: String, value: String, tMs: Int64? = nil) -> Int64? {
         guard case .connected = status, let session, !session.connectedPeers.isEmpty else { return nil }
         let off = offsetMs
-        let e = LiveEvent(tMs: tMs ?? Int64((Double(LinkConfig.nowMs) + (off ?? 0)).rounded()), kind: kind, value: value)
-        guard let d = try? JSONEncoder().encode(Wire(kind: "viewer_event", event: e, clockCorrected: off != nil)) else { return nil }
-        try? session.send(d, toPeers: session.connectedPeers, with: .reliable)
+        let operationID = UUID().uuidString.lowercased()
+        let e = LiveEvent(tMs: tMs ?? Int64((Double(LinkConfig.nowMs) + (off ?? 0)).rounded()), kind: kind, value: value,
+                          operationID: operationID, sessionID: state?.sessionID)
+        pendingViewerEvents[operationID] = (currentCameraID ?? "", e)
+        latestOperationID = operationID
+        setEventStatus(ViewerEventStatus(operationID: operationID, tMs: e.tMs, kind: kind, value: value, state: "sending"))
+        guard transmitViewerEvent(e, session: session) else { return nil }
         return e.tMs
+    }
+
+    func makeFamilyNoteTarget() -> LiveViewerFamilyNoteTarget? {
+        guard isConnected, let state, state.recording,
+              let subjectID = state.subjectID, let sessionID = state.sessionID else { return nil }
+        return LiveViewerFamilyNoteTarget(subjectID: subjectID, subjectName: state.personName ?? "対象者",
+            sessionID: sessionID,
+            capturedAtMs: Int64((Double(LinkConfig.nowMs) + (offsetMs ?? 0)).rounded()))
+    }
+
+    func currentCaptureClockMs() -> Int64 {
+        Int64((Double(LinkConfig.nowMs) + (offsetMs ?? 0)).rounded())
+    }
+
+    /// Persist before sending. Failed submissions keep their original operation id for retry.
+    @discardableResult
+    func sendFamilyNote(_ note: LiveFamilyNoteSubmission) -> Bool {
+        guard note.protocolVersion == LiveFamilyNoteSubmission.currentProtocolVersion,
+              !note.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        pendingFamilyNotes[note.operationID] = PendingLiveFamilyNote(cameraID: currentCameraID ?? "", submission: note)
+        do { try PendingLiveFamilyNoteStore.save(pendingFamilyNotes) }
+        catch {
+            setFamilyNoteStatus(note, state: "failed", reason: "送信待ち記録をこの端末に保存できませんでした：\(error.localizedDescription)")
+            return false
+        }
+        guard isConnected, let session, !session.connectedPeers.isEmpty else {
+            setFamilyNoteStatus(note, state: "disconnected", reason: "未接続です。入力は保持しています")
+            return false
+        }
+        guard state?.sessionID == note.sessionID, state?.subjectID == note.subjectID else {
+            setFamilyNoteStatus(note, state: "failed", reason: "対象のiPhone・観察セッションを確認できません。元のセッションへ接続後に再送できます")
+            return false
+        }
+        setFamilyNoteStatus(note, state: "sending", reason: nil)
+        return transmitFamilyNote(note, session: session)
+    }
+
+    func retryFamilyNote(operationID: String) {
+        guard let pending = pendingFamilyNotes[operationID] else { return }
+        let note = pending.submission
+        guard isConnected, let session, !session.connectedPeers.isEmpty else {
+            setFamilyNoteStatus(note, state: "disconnected", reason: "未接続です。入力は保持しています")
+            return
+        }
+        guard pending.cameraID == (currentCameraID ?? ""),
+              state?.sessionID == note.sessionID, state?.subjectID == note.subjectID else {
+            setFamilyNoteStatus(note, state: "failed", reason: "元の対象者・観察セッションに接続していません")
+            return
+        }
+        setFamilyNoteStatus(note, state: "sending", reason: nil)
+        _ = transmitFamilyNote(note, session: session)
+    }
+
+    func discardFamilyNote(operationID: String) {
+        pendingFamilyNotes.removeValue(forKey: operationID)
+        familyNoteStatuses.removeValue(forKey: operationID)
+        if pendingFamilyNotes.isEmpty { PendingLiveFamilyNoteStore.removeFile() }
+        else { try? PendingLiveFamilyNoteStore.save(pendingFamilyNotes) }
+    }
+
+    var latestPendingFamilyNoteStatus: ViewerEventStatus? {
+        familyNoteStatuses.values.filter { $0.state != "saved" }.max { $0.tMs < $1.tMs }
+    }
+
+    private var isConnected: Bool { if case .connected = status { return true }; return false }
+
+    private func transmitFamilyNote(_ note: LiveFamilyNoteSubmission, session: MCSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(Wire(kind: "viewer_family_note", viewerID: viewerID, familyNote: note)) else {
+            setFamilyNoteStatus(note, state: "failed", reason: "送信内容を作成できませんでした")
+            return false
+        }
+        do {
+            try session.send(data, toPeers: session.connectedPeers, with: .reliable)
+            return true
+        } catch {
+            setFamilyNoteStatus(note, state: "failed", reason: error.localizedDescription)
+            return false
+        }
+    }
+
+    private func setFamilyNoteStatus(_ note: LiveFamilyNoteSubmission, state: String, reason: String?) {
+        familyNoteStatuses[note.operationID] = ViewerEventStatus(operationID: note.operationID,
+            tMs: note.capturedAtMs, kind: "family_note", value: "", state: state, reason: reason)
+    }
+
+    private func transmitPendingFamilyNotes(session: MCSession, cameraID: String) {
+        guard let state else { return }
+        for pending in pendingFamilyNotes.values where pending.cameraID == cameraID {
+            let note = pending.submission
+            guard state.sessionID == note.sessionID, state.subjectID == note.subjectID,
+                  familyNoteStatuses[note.operationID]?.state == "unknown" else { continue }
+            setFamilyNoteStatus(note, state: "sending", reason: nil)
+            _ = transmitFamilyNote(note, session: session)
+        }
+    }
+
+    private func transmitViewerEvent(_ event: LiveEvent, session: MCSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(Wire(kind: "viewer_event", event: event,
+                                                       clockCorrected: offsetMs != nil, viewerID: viewerID)) else {
+            setEventFailure(event, reason: "送信内容を作成できませんでした")
+            return false
+        }
+        do {
+            try session.send(data, toPeers: session.connectedPeers, with: .reliable)
+            return true
+        } catch {
+            setEventFailure(event, reason: error.localizedDescription)
+            return false
+        }
+    }
+
+    private func setEventFailure(_ event: LiveEvent, reason: String) {
+        guard let id = event.operationID else { return }
+        setEventStatus(ViewerEventStatus(operationID: id, tMs: event.tMs, kind: event.kind,
+                                         value: event.value, state: "failed", reason: reason))
+    }
+
+    private func setEventStatus(_ status: ViewerEventStatus) {
+        eventStatuses[status.operationID] = status
+        if status.operationID == latestOperationID { latestEventStatus = status }
+    }
+
+    func retryLatestEvent() {
+        guard let status = latestEventStatus, status.state == "failed",
+              let pending = pendingViewerEvents[status.operationID], pending.cameraID == currentCameraID,
+              let session,
+              case .connected = self.status else { return }
+        setEventStatus(ViewerEventStatus(operationID: status.operationID, tMs: status.tMs,
+            kind: status.kind, value: status.value, state: "sending"))
+        _ = transmitViewerEvent(pending.event, session: session)
     }
 
     private func onTimer() {
@@ -671,11 +914,32 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
                 if id != self.historyCameraID {
                     self.historyCameraID = id
                     self.bands = [:]; self.eyesBand = []; self.voiceBand = []; self.scenes = []; self.heads = []; self.events = []; self.headTurns = []   // 普段は、撮る側がつながったときに必ず送ってくる
+                    self.clearCurrentMonitorMetadata()
                 }
+                for (operationID, pending) in self.pendingViewerEvents
+                    where pending.cameraID == id && self.eventStatuses[operationID]?.state == "unknown" {
+                    if let old = self.eventStatuses[operationID] {
+                        self.setEventStatus(ViewerEventStatus(operationID: old.operationID, tMs: old.tMs,
+                            kind: old.kind, value: old.value, state: "sending"))
+                    }
+                    _ = self.transmitViewerEvent(pending.event, session: session)
+                }
+                if let id { self.transmitPendingFamilyNotes(session: session, cameraID: id) }
                 self.ping()
             case .notConnected:
                 self.inviteStarted = nil
                 self.video = nil
+                self.profileRoster = nil
+                self.profileRostersBySession = [:]
+                self.activeChanges = []
+                for (operationID, status) in self.eventStatuses where status.state == "sending" {
+                    self.setEventStatus(ViewerEventStatus(operationID: operationID, tMs: status.tMs,
+                        kind: status.kind, value: status.value, state: "unknown", reason: "接続が切れたため保存結果は未確認です"))
+                }
+                for note in self.pendingFamilyNotes.values.map(\.submission)
+                    where self.familyNoteStatuses[note.operationID]?.state == "sending" {
+                    self.setFamilyNoteStatus(note, state: "unknown", reason: "接続が切れたため保存結果は未確認です")
+                }
                 let id = self.cameraIDs[peerID] ?? self.currentCameraID
                 switch self.status {
                 case .requesting(let name):
@@ -713,10 +977,32 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
             switch w.kind {
             case "state":
                 guard let s = w.state.map(Self.normalized) else { return }
+                if let sessionID = s.sessionID, sessionID != self.currentSessionID {
+                    self.currentSessionID = sessionID
+                    self.audioLevelHistory = AudioLevelHistory()
+                    self.speakerCandidates.removeAll { $0.sessionID != sessionID }
+                    self.endedChanges.removeAll { $0.sessionID != sessionID }
+                    self.terminalChangeIDs = Set(self.endedChanges.map(\.id))
+                    self.activeChanges = []
+                    self.profileRoster = self.profileRostersBySession[sessionID]
+                }
                 self.state = s
                 self.lastReceived = Date()
+                if case .connected = self.status, let cameraID = self.currentCameraID, let activeSession = self.session {
+                    self.transmitPendingFamilyNotes(session: activeSession, cameraID: cameraID)
+                }
                 if let off = self.offsetMs { self.latencyMs = Double(t1) + off - Double(s.captureMs) }
                 self.addHistory(s)
+                if s.recording, let db = s.rmsDb, let at = s.rmsAtMs, s.sessionID == self.currentSessionID {
+                    var history = self.audioLevelHistory
+                    history.append(at: Double(at) / 1000, rmsDB: Float(db))
+                    self.audioLevelHistory = history
+                }
+                if !s.recording {
+                    self.activeChanges = []
+                } else if let changes = s.activeChanges, s.sessionID == self.currentSessionID {
+                    self.activeChanges = changes.filter { $0.state == "ongoing" && !self.terminalChangeIDs.contains($0.id) }
+                }
             case "baseline":
                 self.baseline = w.baseline
             case "event":
@@ -725,11 +1011,63 @@ final class ViewerLink: NSObject, ObservableObject, MCNearbyServiceBrowserDelega
                     if let i = self.events.lastIndex(where: { $0.kind == "mark" && $0.tMs == e.tMs }) {
                         self.events[i].detail = e.value.isEmpty ? nil : e.value
                     }
-                } else {
+                } else if !self.events.contains(where: { existing in
+                    existing.id == e.id || (e.operationID != nil && existing.operationID == e.operationID)
+                }) {
                     self.events.append(e)
                 }
             case "head_turns":
                 self.headTurns = w.headTurns ?? []
+            case "profile":
+                guard let roster = w.profileRoster else { return }
+                if let sessionID = roster.sessionID {
+                    self.profileRostersBySession[sessionID] = roster
+                    if self.profileRostersBySession.count > 4,
+                       let oldest = self.profileRostersBySession.keys.first(where: { $0 != self.currentSessionID }) {
+                        self.profileRostersBySession.removeValue(forKey: oldest)
+                    }
+                    if self.currentSessionID == nil || self.currentSessionID == sessionID {
+                        self.profileRoster = roster
+                    }
+                } else if self.currentSessionID == nil {
+                    self.profileRoster = roster
+                }
+            case "speaker_candidate":
+                guard let candidate = w.speakerCandidate,
+                      self.currentSessionID == nil || candidate.sessionID == self.currentSessionID else { return }
+                if !self.speakerCandidates.contains(where: { $0.id == candidate.id }) {
+                    self.speakerCandidates.append(candidate)
+                }
+                if let newest = self.speakerCandidates.map(\.endMs).max() {
+                    self.speakerCandidates.removeAll { $0.endMs < newest - Int64(AudioLevelHistory.windowSeconds * 1000) }
+                }
+            case "change":
+                for change in w.changes ?? [] where self.currentSessionID == nil || change.sessionID == self.currentSessionID {
+                    if change.state == "ongoing" {
+                        if !self.terminalChangeIDs.contains(change.id),
+                           !self.activeChanges.contains(where: { $0.id == change.id }) { self.activeChanges.append(change) }
+                    } else if !self.endedChanges.contains(where: { $0.id == change.id }) {
+                        self.terminalChangeIDs.insert(change.id)
+                        self.activeChanges.removeAll { $0.id == change.id }
+                        self.endedChanges.append(change)
+                    }
+                }
+                if self.endedChanges.count > 24 { self.endedChanges.removeFirst(self.endedChanges.count - 24) }
+            case "viewer_receipt":
+                guard let receipt = w.receipt else { return }
+                let state = receipt.status == "saved" ? "saved" : "failed"
+                if self.eventStatuses[receipt.operationID] != nil {
+                    self.setEventStatus(ViewerEventStatus(operationID: receipt.operationID, tMs: receipt.tMs,
+                        kind: receipt.kind, value: receipt.value, state: state, reason: receipt.reason))
+                    if state == "saved" { self.pendingViewerEvents.removeValue(forKey: receipt.operationID) }
+                } else if let note = self.pendingFamilyNotes[receipt.operationID]?.submission {
+                    self.setFamilyNoteStatus(note, state: state, reason: receipt.reason)
+                    if state == "saved" {
+                        self.pendingFamilyNotes.removeValue(forKey: receipt.operationID)
+                        if self.pendingFamilyNotes.isEmpty { PendingLiveFamilyNoteStore.removeFile() }
+                        else { try? PendingLiveFamilyNoteStore.save(self.pendingFamilyNotes) }
+                    }
+                }
             case "pong":
                 guard let t0 = w.t0, let tc = w.tc, t1 >= t0 else { return }
                 self.clock.append((t1 - t0, Double(tc) - Double(t0 + t1) / 2))

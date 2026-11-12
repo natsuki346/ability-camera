@@ -41,13 +41,22 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
     private(set) var numFaces = 2
     /// 2つ映ったときに本人として選ぶ、普段の顔の位置と大きさ（無いときは大きいほう）
     private var preferred: (box: Box, sd: Box)?
-    private var sentAt: [Int: CFTimeInterval] = [:]
+    /// Detection results are asynchronous. Keep the transform and face-selection
+    /// settings that belonged to each submitted image instead of reading the
+    /// latest camera settings when its result comes back.
+    private struct SubmittedFrame {
+        let submittedAt: CFTimeInterval
+        let imageSize: CGSize
+        let preferred: (box: Box, sd: Box)?
+        let mirrored: Bool
+    }
+    private var submittedFrames: [Int: SubmittedFrame] = [:]
     private var lastTs = -1
     private var submitted = 0      // 解析に渡したコマの数（解析コマ/秒が落ちていないか見る）
     private var notSubmitted = 0   // 解析に渡せなかったコマ（探す顔の数を変えて作り直している間・時刻が戻った・画像にできなかった。v1.19〜）
     private var returned = 0       // 結果が返ってきたコマ（v1.19〜。渡したのに返らないコマは MediaPipe が捨てたもの）
     private var imageSize = CGSize.zero
-    private var mirrored = false   // 解析に渡す映像が鏡（前面カメラ）。記録の値を背面と同じ意味に直す（v1.6.1〜）
+    private var minimumAcceptedCaptureMs = Int.min
     private let lock = NSLock()
 
     /// 届いた映像の大きさ（横長なら、カメラに回転を決め直させる）
@@ -78,19 +87,10 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
                              Box(cx: max($0.cx.std, 0.05), cy: max($0.cy.std, 0.05), w: max($0.w.std, 0.05))) }
     }
 
-    func setMirrored(_ m: Bool) {
-        lock.lock(); mirrored = m; lock.unlock()
-    }
-
-    /// 鏡の映像で取れた値を、背面（鏡でない映像）と同じ意味に直す：左右の表情の名前を入れ替える
-    static func unmirrorBlendshapes(_ bs: [String: Float]) -> [String: Float] {
-        var out: [String: Float] = [:]
-        for (k, v) in bs {
-            if k.hasSuffix("Left") { out[String(k.dropLast(4)) + "Right"] = v }
-            else if k.hasSuffix("Right") { out[String(k.dropLast(5)) + "Left"] = v }
-            else { out[k] = v }
-        }
-        return out
+    /// Ignore detections captured before a camera switch. Their callbacks can
+    /// arrive later and must not replace the new camera's live state.
+    func acceptResultsCaptured(from minimumMs: Int) {
+        lock.lock(); minimumAcceptedCaptureMs = minimumMs; lock.unlock()
     }
 
     /// 探す顔の数を変える（作り直す）
@@ -122,7 +122,7 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
         lock.lock(); landmarker = lm; lock.unlock()
     }
 
-    func process(_ sampleBuffer: CMSampleBuffer) {
+    func process(_ sampleBuffer: CMSampleBuffer, analysisMirrored: Bool) {
         let ms = Int(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) * 1000)
         lock.lock()
         guard let landmarker else { notSubmitted += 1; lock.unlock(); return }   // 探す顔の数を変えて作り直している間
@@ -133,8 +133,9 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             imageSize = CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
         }
         let size = imageSize
-        sentAt[ms] = CACurrentMediaTime()
-        sentAt = sentAt.filter { $0.key > ms - 3000 }      // 返ってこなかったコマの分を掃除
+        submittedFrames[ms] = SubmittedFrame(submittedAt: CACurrentMediaTime(), imageSize: size,
+                                              preferred: preferred, mirrored: analysisMirrored)
+        submittedFrames = submittedFrames.filter { $0.key > ms - 3000 }      // 返ってこなかったコマの分を掃除
         lock.unlock()
         onImageSize?(size)
 
@@ -142,7 +143,7 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             let image = try MPImage(sampleBuffer: sampleBuffer, orientation: .up)
             try landmarker.detectAsync(image: image, timestampInMilliseconds: ms)
         } catch {
-            lock.lock(); sentAt[ms] = nil; submitted -= 1; notSubmitted += 1; lock.unlock()
+            lock.lock(); submittedFrames[ms] = nil; submitted -= 1; notSubmitted += 1; lock.unlock()
         }
     }
 
@@ -175,8 +176,15 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
                         error: Error?) {
         let now = CACurrentMediaTime()
         lock.lock()
-        let sent = sentAt.removeValue(forKey: timestampInMilliseconds), size = imageSize, pref = preferred, mir = mirrored
+        let submitted = submittedFrames.removeValue(forKey: timestampInMilliseconds)
         returned += 1
+        guard let submitted, timestampInMilliseconds >= minimumAcceptedCaptureMs else {
+            lock.unlock()
+            return   // the per-frame transform context expired; never reinterpret with current camera settings
+        }
+        let size = submitted.imageSize
+        let pref = submitted.preferred
+        let mir = submitted.mirrored
         lock.unlock()
 
         // 顔が2つ映ったら、普段の位置・大きさに近いほうを本人として使う（普段がまだ無ければ大きいほう）
@@ -218,15 +226,15 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             if mir, pts.count == Self.keyPointIndices.count {   // 両目尻・両口角の左右を入れ替える（背面と同じ並び）
                 pts.swapAt(3, 4); pts.swapAt(5, 6)
             }
-            if mir { bs = Self.unmirrorBlendshapes(bs) }
+            bs = FaceDirection.personRelativeBlendshapes(bs, analysisMirrored: mir)
             mesh = lms.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
             let mats = result?.facialTransformationMatrixes ?? []
             pose = (mats.indices.contains(pick) ? mats[pick] : mats.first).flatMap(Self.pose)
-            // 変換行列から出した向きは、鏡でない映像で見て右が +。鏡の映像なら左右を直し、そのあと本人から見た右・左にする
-            // （鏡でない映像で見て右＝向かい合う本人の左。v1.7.1〜）
+            // 変換行列の向きを、投入時に保存した鏡像条件で本人基準へ変換する。
             if let p = pose {
-                let imageYaw = mir ? -p.yaw : p.yaw, imageRoll = mir ? -p.roll : p.roll
-                pose = Pose(yaw: -imageYaw, pitch: p.pitch, roll: -imageRoll)
+                let normalized = FaceDirection.personRelativePose(yaw: p.yaw, pitch: p.pitch,
+                                                                  roll: p.roll, analysisMirrored: mir)
+                pose = Pose(yaw: normalized.yaw, pitch: normalized.pitch, roll: normalized.roll)
             }
             // 顔の点の距離（v1.15〜）：x と y の縮尺をそろえる（高さを 1 に）。左右で平均するので鏡でも同じ値
             let ar = size.height > 0 ? Double(size.width / size.height) : 1
@@ -244,7 +252,7 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             mesh: mesh,
             imageSize: size,
             pose: pose,
-            procMs: sent.map { (now - $0) * 1000 } ?? -1,
+            procMs: (now - submitted.submittedAt) * 1000,
             latMs: now * 1000 - Double(timestampInMilliseconds),
             faceCount: boxes.compactMap { $0 }.count,
             box: boxes.indices.contains(pick) ? boxes[pick] : nil,

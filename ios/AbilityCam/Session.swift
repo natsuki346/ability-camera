@@ -53,7 +53,7 @@ struct SessionStats {
         if lastMs == nil || t > lastMs! { lastMs = t }
     }
 
-    func summary(file: String, startedMs: Int64?, recovered: Bool) -> SessionSummary {
+    func summary(file: String, startedMs: Int64?, recovered: Bool, endReason: String? = nil) -> SessionSummary {
         let r1 = { (x: Double) in (x * 10).rounded() / 10 }
         let r2 = { (x: Double) in (x * 100).rounded() / 100 }
         let start = startedMs ?? firstMs ?? 0
@@ -66,6 +66,7 @@ struct SessionStats {
             yawLimitDeg: Self.yawLimit,
             segments: segments, marks: marks, scenes: scenes,
             recovered: recovered,
+            endReason: recovered ? "unknown_interruption" : endReason,
             device: UIDevice.current.model, ios: UIDevice.current.systemVersion)
     }
 }
@@ -89,6 +90,7 @@ struct SessionSummary: Codable, Identifiable {
     let marks: Int
     let scenes: Int
     let recovered: Bool              // 要約を作る前に終了され、次に開いたときに整理した
+    let endReason: String?            // missing = legacy summary with unknown termination state
     let device: String
     let ios: String
 
@@ -96,10 +98,43 @@ struct SessionSummary: Codable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case type, schema, file, frames, segments, marks, scenes, recovered, device, ios
+        case endReason = "end_reason"
         case tMs = "t_ms", startedMs = "started_ms", endedMs = "ended_ms", durationS = "duration_s"
         case faceS = "face_s", faceRatio = "face_ratio", facingS = "facing_s", facingRatio = "facing_ratio"
         case yawLimitDeg = "yaw_limit_deg"
     }
+}
+
+enum SessionEndLabel {
+    static func text(_ summary: SessionSummary) -> String {
+        switch summary.endReason {
+        case "normal": "正常終了"
+        case "background_interrupted": "バックグラウンド移行で中断"
+        case "termination_requested": "アプリ終了時に確定"
+        case "role_changed": "役割変更で終了"
+        case "recording_replaced": "新しい記録へ切替"
+        case "unknown_interruption": "終了状態不明（残存データから回復）"
+        case nil: "終了状態不明（旧記録）"
+        default: "終了状態不明"
+        }
+    }
+}
+
+/// Ephemeral review shown after ending a capture. It does not alter the exported session summary schema.
+struct SessionReviewOutcome: Identifiable {
+    var summary: SessionSummary
+    let audioRows: Int
+    let speakerRows: Int
+    let hadMicrophoneInput: Bool
+    var familyNotes: Int?
+    var unconfirmedFamilyRecords: Int?
+    var unknownFamilyReviewRecords: Int?
+    var summarySaved: Bool
+    var summarySaveError: String?
+    var pendingManualWrites: Int
+
+    var id: String { summary.file }
+    var recordingId: String { String(summary.startedMs) }
 }
 
 /// 「ファイル」アプリ > このiPhone内 > Ability Cam の sessions.jsonl と、記録のファイル

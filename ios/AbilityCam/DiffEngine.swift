@@ -59,8 +59,8 @@ enum DiffCriteria {
     static let voiceBaselineS = 10.0
     // 途中まで集めた声の普段は人ごとに保存して、次のセッションで続きから足す（v1.7〜）。集め始めてからこの日数たったら捨てる
     static let voiceBaselineMaxAgeDays = 14.0
-    // 声が出た（v1.7〜、criteria.json の voice_on）：普段とは比べず、本人の声のコマがあったという事実だけ。
-    // 本人の声のコマを、間が gapS 未満ならひとまとまりにし、最初から最後までが minS 以上なら「声が出た」（最初のコマから最後のコマまで）
+    // 発声候補（criteria.json の voice_on）：音量活動や話者照合ではなく、既存 voice_self 判定の区間。
+    // on の間が gapS 未満なら結合し、区間長が minS 以上で表示（短い結合間隔を含む）。取得不能は別状態。
     static let voiceOnMinS = 0.3
     static let voiceOnGapS = 0.5
     // 重なりのできごと（v1.12〜、criteria.json の co_change。すべて仮の値で、記録を見て決め直す）：
@@ -388,7 +388,7 @@ enum DiffTarget: Hashable {
     static let eyesClosedKey = "eyes_closed"
     static let eyesClosedLabel = "目を閉じている"
     static let voiceOnKey = "voice_on"
-    static let voiceOnLabel = "声が出た"
+    static let voiceOnLabel = "発声候補（口元・F0）"
 
     /// 画面・見る側・時間の流れに並べる順（表情4つ・目を閉じている・声2つ・声が出た）
     static let all: [DiffTarget] = Metric.main.filter(\.isFace).map { .metric($0) } + [.eyesClosed]
@@ -424,6 +424,8 @@ enum DiffTarget: Hashable {
 }
 
 /// 1つの「違い」（いつもの範囲から外れていた間）
+enum DiffSegmentEnd: Equatable { case natural, unavailable, recordingEnded }
+
 struct DiffSegment: Identifiable, Equatable {
     let id = UUID()
     let target: DiffTarget
@@ -432,6 +434,7 @@ struct DiffSegment: Identifiable, Equatable {
     var endT: Double
     var peakZ: Double
     var open = true           // まだ続いている
+    var endReason: DiffSegmentEnd = .natural
 
     init(metric: Metric, above: Bool, startT: Double, endT: Double, peakZ: Double) {
         target = .metric(metric); self.above = above; self.startT = startT; self.endT = endT; self.peakZ = peakZ
@@ -483,6 +486,7 @@ struct DiffInput {
     var blink: Double?                // eyeBlink 左右平均
     var voice: [Metric: Double]       // 声の大きさ・高さ（このコマで新しく来た値）
     var voiceSelf: Bool? = nil        // 本人の声か（v1.6〜、VoiceSelfTracker）。声の違いは本人の声のコマだけで判定する
+    var voiceAvailable: Bool? = nil   // 新形式では音声測定の鮮度。nil は旧記録で取得状態が不明
 }
 
 /// 撮る側のその場の判定と、リプレイ（記録のファイルから計算し直す）で同じものを使う。
@@ -572,6 +576,19 @@ struct DiffEngine {
         coDet.flush()
     }
 
+    /// Close a face-linked voice candidate at a known camera gap without claiming that
+    /// microphone activity itself ended.
+    mutating func interruptVoiceOn(endReason: DiffSegmentEnd = .unavailable) {
+        drain(until: .infinity)
+        guard let ended = voiceOnDet.interrupt(endReason: endReason) else { return }
+        var segment = active[.voiceOn] ?? DiffSegment(voiceOnFrom: ended.start, to: ended.end)
+        segment.endT = ended.end
+        segment.open = false
+        segment.endReason = endReason
+        finished.append(segment)
+        active[.voiceOn] = nil
+    }
+
     private mutating func drain(until limit: Double) {
         while let first = queue.first {
             switch first {
@@ -635,7 +652,7 @@ struct DiffEngine {
             let k = DiffTarget.metric(m)
             if let e = ended {
                 var seg = active[k] ?? DiffSegment(metric: m, above: e.sign > 0, startT: e.start, endT: e.end, peakZ: e.peak)
-                seg.endT = e.end; seg.peakZ = e.peak; seg.open = false
+                seg.endT = e.end; seg.peakZ = e.peak; seg.open = false; seg.endReason = e.endReason
                 finished.append(seg)
                 active[k] = nil
             }
@@ -658,7 +675,7 @@ struct DiffEngine {
                                                closed: x.face ? x.blink.map { $0 >= DiffCriteria.eyesClosedThreshold } : nil)
         if let e = cEnded {
             var seg = active[.eyesClosed] ?? DiffSegment(eyesClosedFrom: e.start, to: e.end)
-            seg.endT = e.end; seg.open = false
+            seg.endT = e.end; seg.open = false; seg.endReason = e.endReason
             finished.append(seg)
             active[.eyesClosed] = nil
         }
@@ -670,10 +687,13 @@ struct DiffEngine {
         }
 
         // 声が出た：普段が無くても、すべてのコマで判定する（本人の声のコマかどうかだけを見る）
-        let (vStarted, vEnded) = voiceOnDet.step(t: x.t, on: x.voiceSelf == true)
+        // この区間は音量活動そのものではなく、顔・口元を取得できている間の voiceSelf 候補。
+        // 顔が取得できないコマは自然な発声終了と区別し、区間を中断する。
+        let (vStarted, vEnded) = voiceOnDet.step(t: x.t, on: x.voiceSelf == true,
+                                                  available: x.face && faceValid && (x.voiceAvailable ?? true))
         if let e = vEnded {
             var seg = active[.voiceOn] ?? DiffSegment(voiceOnFrom: e.start, to: e.end)
-            seg.endT = e.end; seg.open = false
+            seg.endT = e.end; seg.open = false; seg.endReason = e.endReason
             finished.append(seg)
             active[.voiceOn] = nil
         }
@@ -685,17 +705,26 @@ struct DiffEngine {
         }
     }
 
-    /// 声が出た（review.py の detect_voice_on を1コマずつにしたもの）。
-    /// 本人の声のコマ（on）を、前の on のコマとの間が 0.5秒未満ならひとまとまりにする。まとまりの最初の on から今の on までが 0.3秒以上になったら始まり。
-    /// on のコマが来ないまま、最後の on から 0.5秒たったコマで終わり（終わりの時刻は最後の on のコマ）
+    /// 本人発声候補（review.py の detect_voice_on を1コマずつにしたもの）。
+    /// on のコマを、前の on との間が 0.5秒未満ならひと区間にする。最初から最後までが 0.3秒以上で表示する。
+    /// 区間長には結合された短い間隔も含む。顔の取得不能時は最後の on で中断する。
     struct VoiceOnDetector {
-        struct Seg { var start: Double; var end: Double }
+        struct Seg { var start: Double; var end: Double; var endReason: DiffSegmentEnd = .natural }
         private var first: Double?
         private var lastOn: Double?
         private(set) var seg: Seg?
 
-        mutating func step(t: Double, on: Bool) -> (Seg?, Seg?) {
+        mutating func step(t: Double, on: Bool, available: Bool = true) -> (Seg?, Seg?) {
             var ended: Seg?
+            guard available else {
+                if var s = seg {
+                    s.end = lastOn ?? s.end
+                    s.endReason = .unavailable
+                    ended = s
+                }
+                seg = nil; first = nil; lastOn = nil
+                return (nil, ended)
+            }
             if let l = lastOn, t - l >= DiffCriteria.voiceOnGapS - 1e-9 {   // 切れ目
                 if var s = seg { s.end = l; ended = s }
                 seg = nil; first = nil; lastOn = nil
@@ -715,13 +744,21 @@ struct DiffEngine {
             }
             return (nil, ended)
         }
+
+        mutating func interrupt(endReason: DiffSegmentEnd = .unavailable) -> Seg? {
+            defer { seg = nil; first = nil; lastOn = nil }
+            guard var s = seg else { return nil }
+            s.end = lastOn ?? s.end
+            s.endReason = endReason
+            return s
+        }
     }
 
     /// 目を閉じている（review.py の detect_eyes_closed を1コマずつにしたもの）。
     /// 閉じている（eyeBlink 左右平均 ≥ 0.5）が 0.5秒以上続いたら始まり（閉じ始めた時刻から）、閉じていないが 0.2秒続いたら、その最初のコマで終わり。
     /// 判定できないコマ（普段が無い・顔が読めない・横を向きすぎ）が来たら、前のコマで打ち切る。顔の無いコマ（closed が nil）は何も変えない
     struct ClosedDetector {
-        struct Seg { var start: Double; var end: Double }
+        struct Seg { var start: Double; var end: Double; var endReason: DiffSegmentEnd = .natural }
         private var run0: Double?
         private(set) var seg: Seg?
         private var open0: Double?
@@ -734,6 +771,7 @@ struct DiffEngine {
                 run0 = nil; open0 = nil
                 guard var s = seg else { return (nil, nil) }
                 s.end = max(prevT, s.start)
+                s.endReason = .unavailable
                 seg = nil
                 return (nil, s)
             }
@@ -766,7 +804,7 @@ struct DiffEngine {
 
     /// review.py の detect() を1コマずつにしたもの
     struct Detector {
-        struct Seg { var sign: Int; var start: Double; var end: Double; var peak: Double }
+        struct Seg { var sign: Int; var start: Double; var end: Double; var peak: Double; var endReason: DiffSegmentEnd = .natural }
         private var run0: Double?
         private var runSign = 0
         private var runPeak = 0.0
@@ -793,6 +831,7 @@ struct DiffEngine {
             }
             guard let z else {   // 判定できないコマ：前のコマで打ち切る
                 s.end = max(prevT, s.start)
+                s.endReason = .unavailable
                 seg = nil
                 return (nil, s)
             }

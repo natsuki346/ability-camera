@@ -10,6 +10,7 @@ struct FrameRecord: Encodable {
     let pts: [[Float]]?
     let rmsDb: Float?
     let f0Hz: Float?
+    var audioAvailable: Bool? = nil   // Whether microphone analysis had a fresh sample for this camera frame.
     let procMs: Double
     let latMs: Double
     var yawDeg: Double?         // 顔の向き（度）。本人から見て右・上・右へ傾く が +（v1.7.1〜、direction_version 2。それまでは映像で見て右）
@@ -29,7 +30,7 @@ struct FrameRecord: Encodable {
     var geoPts: [[Float]]?        // それに使った点（FaceGeometry.indices の順、[x, y]。高さを 1 とした単位）
 
     enum CodingKeys: String, CodingKey {
-        case type, tMs = "t_ms", face, bs, pts, rmsDb = "rms_db", f0Hz = "f0_hz", procMs = "proc_ms", latMs = "lat_ms"
+        case type, tMs = "t_ms", face, bs, pts, rmsDb = "rms_db", f0Hz = "f0_hz", audioAvailable = "audio_available", procMs = "proc_ms", latMs = "lat_ms"
         case yawDeg = "yaw_deg", pitchDeg = "pitch_deg", rollDeg = "roll_deg", faceCx = "face_cx", faceCy = "face_cy", faceW = "face_w"
         case voiceSelf = "voice_self", voiceSelfReason = "voice_self_reason", voiceCorr = "voice_corr", voiceCorrOther = "voice_corr_other"
         case voiceMatch = "voice_match", otherJawOpen = "other_jaw_open", geo, geoPts = "geo_pts"
@@ -64,8 +65,17 @@ struct SpeakerRecord: Encodable {
     /// speaker_rel_margin 以上高ければ true、そうでなければ false。ほかに登録した人がいなければ self_by_speaker と同じ。選んでいる人の登録が無ければ null。
     /// 「本人以外の声」はこれで決める（判定の voice_self には使わない）
     let selfBySpeakerRel: Nullable<Bool>
+    /// Candidate label for this analyzed interval. Scores are similarities, not calibrated probabilities.
+    var candidateStatus: String? = nil
+    var candidateKind: String? = nil
+    var candidatePersonId: String? = nil
+    var candidateMethod: String? = nil
+    var candidateInputSourceId: String? = nil
+    var acquisitionStatus: String? = nil
     enum CodingKeys: String, CodingKey { case type, tMs = "t_ms", windowMs = "window_ms", scores, calcMs = "calc_ms", model, f0Ratio = "f0_ratio",
-        fbankMs = "fbank_ms", predictMs = "predict_ms", waitMs = "wait_ms", selfBySpeaker = "self_by_speaker", selfBySpeakerRel = "self_by_speaker_rel" }
+        fbankMs = "fbank_ms", predictMs = "predict_ms", waitMs = "wait_ms", selfBySpeaker = "self_by_speaker", selfBySpeakerRel = "self_by_speaker_rel",
+        candidateStatus = "candidate_status", candidateKind = "candidate_kind", candidatePersonId = "candidate_person_id", candidateMethod = "candidate_method",
+        candidateInputSourceId = "candidate_input_source_id", acquisitionStatus = "acquisition_status" }
 }
 
 /// nil のときも null と書く値（書いていない古い記録と見分けるため）
@@ -98,6 +108,7 @@ struct EventRecord: Encodable {
     var faceReadable: Bool?     // change のときだけ
     var source: String?         // 見る側で押したときは "viewer"（撮る側で押したときは書かない）
     var by: String?             // 見る側の端末の名前
+    var operationID: String? = nil // viewer_event: stable deduplication key for retries
     var clockCorrected: Bool?   // 見る側：押した瞬間の時刻を、2台の時計のずれを直して記録したか
     var head: String?           // head_turn：新しい向き（front / right / left / hidden / oblique）
     var from: String?           // head_turn：前の向き
@@ -105,7 +116,8 @@ struct EventRecord: Encodable {
     var camera: String?         // camera：切り替えたカメラ（wide / ultra_wide / front）
     var count: Int?             // faces：映っている顔の数（0.5秒続いたもの）。faces_limit：探す顔の数
     var baseline: String?       // change：どちらの普段で比べたか（today / saved、v1.2〜）
-    var personId: String?       // person：選んだ人の id（名前は書かない）
+    var baselineID: String? = nil
+    var personId: String? = nil
     var savedCamera: String?    // saved_baseline_skipped：保存した普段のカメラ
     var mirrorCorrected: Bool?  // camera：解析に渡す映像が鏡のようになっていて、記録の値（左右の表情・yaw・roll・顔の枠）を背面と同じ意味に直した（v1.6.1〜）
     var orientationVersion: Int? // camera：解析に渡す映像の向きの決め方（camera_orientation_version、v1.6.1〜は 2）
@@ -157,8 +169,8 @@ struct EventRecord: Encodable {
     var returnedFrames: Int?     // その間に結果が返ったコマ
 
     enum CodingKeys: String, CodingKey {
-        case type, tMs = "t_ms", kind, value, faceReadable = "face_readable", source, by
-        case clockCorrected = "clock_corrected", head, from, yawDeg = "yaw_deg", camera, count, baseline, personId = "person_id", savedCamera = "saved_camera", mirrorCorrected = "mirror_corrected", orientationVersion = "camera_orientation_version", part, median, iqr
+        case type, tMs = "t_ms", kind, value, faceReadable = "face_readable", source, by, operationID = "operation_id"
+        case clockCorrected = "clock_corrected", head, from, yawDeg = "yaw_deg", camera, count, baseline, baselineID = "baseline_id", personId = "person_id", savedCamera = "saved_camera", mirrorCorrected = "mirror_corrected", orientationVersion = "camera_orientation_version", part, median, iqr
         case collect, validS = "valid_s", score, computedS = "computed_s", notSelfS = "not_self_s", noF0S = "no_f0_s", noFramesS = "no_frames_s", final, gateVersion = "gate_version", cached, computeUnits = "compute_units", loadMs = "load_ms", plan, audio
         case endMs = "end_ms", durationS = "duration_s", above, metrics, groups, atEnd = "at_end", ratio, windowS = "window_s", faceFrames = "face_frames", closedFrames = "closed_frames", detail, detailAt = "detail_at", startMs = "start_ms", max
         case gapMs = "gap_ms", reason, cameraFrames = "camera_frames", droppedFrames = "dropped_frames", submittedFrames = "submitted_frames"
@@ -194,6 +206,8 @@ struct BaselineRecord: Encodable {
     var compared = true         // この普段で「いつもとの違い」を比べたか（false：記録しただけ）
     var savedMs: Int64?         // saved：保存した日時
     var camera: String?         // saved：保存したときのカメラ
+    var faceDirectionVersion: Int? // 保存基準の本人基準左右の正規化版（旧プロフィールでは不明）
+    var cameraOrientationVersion: Int? // 保存基準の画像向き処理版（旧プロフィールでは不明）
     var faceBox: FaceBoxStats?  // 普段の間の顔の位置と大きさ（v1.2〜）
     var pose: [String: Stat]?   // 普段の間の顔の向き（yaw_deg・pitch_deg・roll_deg の n・平均・標準偏差、本人から見て。v1.8〜。アプリは比べるのに使わず、振り返りレポートだけ）
     var part: String?           // face：表情の普段 / voice：声の普段（v1.6〜。無い行は両方）
@@ -207,9 +221,13 @@ struct BaselineRecord: Encodable {
     var fromTodayYawDeg: Double?  // from_today の指標の普段の yaw（今日の普段の yaw の中央値、v1.17〜。目の指標を顔の向きで外すのに使う）
     var fromToday: [String]?    // 保存した普段に無かったので、今日の普段から足した指標（v1.15〜。saved の行で、この時刻からその指標も比べる）
     var asym: [String: Stat]?   // 左右の差（左 − 右、本人から見て）の普段（v1.12〜。brow_down・orbit・mouth_smile。判定には使わず、振り返りレポートで比べる）
+    var baselineID: String? = nil
+    var personId: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case source, compared, savedMs = "saved_ms", camera, faceBox = "face_box", pose, eyesClosedS = "eyes_closed_s", part, voiceValidS = "voice_valid_s"
+        case source, compared, savedMs = "saved_ms", camera, baselineID = "baseline_id", personId = "person_id"
+        case faceDirectionVersion = "face_direction_version", cameraOrientationVersion = "camera_orientation_version"
+        case faceBox = "face_box", pose, eyesClosedS = "eyes_closed_s", part, voiceValidS = "voice_valid_s"
         case voiceSessions = "voice_sessions", voiceDays = "voice_days", voiceCarriedS = "voice_carried_s", asym, fromToday = "from_today", fromTodayYawDeg = "from_today_yaw_deg", stdFloor = "std_floor", calibMs = "calib_ms"
         case type, tMs = "t_ms", startedMs = "started_ms", wallS = "wall_s", validS = "valid_s"
         case yawLimitDeg = "yaw_limit_deg", warmupS = "warmup_s", minN = "min_n", targetS = "target_s", blinkMasked = "blink_masked", metrics
@@ -217,20 +235,38 @@ struct BaselineRecord: Encodable {
 }
 
 final class SessionLogger {
+    struct FinishCounts {
+        let summary: SessionSummary
+        let audioRows: Int
+        let speakerRows: Int
+    }
     private let queue = DispatchQueue(label: "logger")
     private var handle: FileHandle?
     private let encoder = JSONEncoder()
     private(set) var fileName: String?
     private var startedMs = Int64.max   // queue の上でだけ触る
+    private var personId: String?       // queue の上でだけ触る。名前ではなく header のID
+    private var lastFrameMs: Int64?
+    private var closedFrameEnds: [String: Int64] = [:]
     private var stats = SessionStats()  // queue の上でだけ触る。書いた行から要約を数える
+    private var confirmedManualIDs: Set<String> = []
+    private var uncertainManualIDs: Set<String> = []
+    private var audioRows = 0
+    private var speakerRows = 0
 
     func start(camera: CameraLens, personId: String?, mirrored: Bool = false, extra: [String: Any] = [:]) throws {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
-        let name = "ability-cam-\(f.string(from: Date())).jsonl"
+        let base = "ability-cam-\(f.string(from: Date()))"
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var name = "\(base).jsonl"
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) {
+            name = "\(base)-\(suffix).jsonl"
+            suffix += 1
+        }
         let url = dir.appendingPathComponent(name)
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
         handle = try FileHandle(forWritingTo: url)
         fileName = name
 
@@ -264,7 +300,10 @@ final class SessionLogger {
         let ms = header["started_at_ms"] as! Int64
         queue.async {
             self.startedMs = ms
+            self.personId = personId
+            self.lastFrameMs = nil
             self.stats = SessionStats()
+            self.audioRows = 0; self.speakerRows = 0
             self.handle?.write(data + Data("\n".utf8))
         }
     }
@@ -279,6 +318,7 @@ final class SessionLogger {
 
     private func count<T>(_ record: T) {
         if let f = record as? FrameRecord {
+            lastFrameMs = max(lastFrameMs ?? f.tMs, f.tMs)
             stats.addFrame(tMs: f.tMs, face: f.face, yawDeg: f.yawDeg)
         } else if let e = record as? EventRecord {
             let v: [String]?
@@ -288,31 +328,82 @@ final class SessionLogger {
             case nil: v = nil
             }
             stats.addEvent(tMs: e.tMs, kind: e.kind, value: v, part: e.part)
+        } else if record is AudioRecord {
+            audioRows += 1
+        } else if record is SpeakerRecord {
+            speakerRows += 1
         }
     }
 
-    /// 家族の印の行がファイルのどこから始まるか（v1.13〜、詳しい中身を書き直すため。queue の上でだけ触る）
-    private var markOffsets: [Int64: UInt64] = [:]
-
-    /// 家族の印を書く（あとで詳しい中身を同じ行に書き直せるように、行の始まりを覚えておく）
+    /// 家族の印は観測イベントとして追記する。後からの注記は別 sidecar に保存する。
     func writeMark(_ e: EventRecord) {
         queue.async {
             guard let h = self.handle, let d = try? self.encoder.encode(e) else { return }
-            if let off = try? h.offset() { self.markOffsets[e.tMs] = off }
             h.write(d + Data("\n".utf8))
             self.count(e)
         }
     }
 
-    /// 記録中のファイルの家族の印の行に、詳しい中身を書き直す（v1.13〜）。そこから後ろの行を読み、印の行だけ変えて書き戻す。
-    /// 返り値は queue の上で決まるので、done で知らせる（書けたか）
-    func amendMark(tMs: Int64, detail: String?, detailAt: Int64, done: @escaping (Bool) -> Void = { _ in }) {
+    /// Write a family mark or scene and wait for the file handle to synchronize.
+    /// An uncertain synchronize is retried by flushing the same already-written row, never appending it twice.
+    func writeManual(_ event: EventRecord, operationID: String, sourceURL: URL, done: @escaping (Bool, String?) -> Void) {
         queue.async {
-            guard let h = self.handle, let name = self.fileName, let off = self.markOffsets[tMs] else { done(false); return }
+            let key = "\(sourceURL.lastPathComponent):\(operationID)"
+            let isCurrentFile = self.fileName == sourceURL.lastPathComponent && self.handle != nil
+            if self.confirmedManualIDs.contains(key) { done(true, nil); return }
+            let handle: FileHandle
+            do {
+                if isCurrentFile, let current = self.handle { handle = current }
+                else { handle = try FileHandle(forWritingTo: sourceURL); try handle.seekToEnd() }
+            } catch { done(false, error.localizedDescription); return }
+            let shouldClose = !isCurrentFile
+            defer { if shouldClose { try? handle.close() } }
+            if self.uncertainManualIDs.contains(key) {
+                do {
+                    try handle.synchronize()
+                    self.uncertainManualIDs.remove(key)
+                    self.confirmedManualIDs.insert(key)
+                    if isCurrentFile { self.count(event) }
+                    done(true, nil)
+                } catch { done(false, error.localizedDescription) }
+                return
+            }
+            guard let data = try? self.encoder.encode(event) else {
+                done(false, "記録行を作成できませんでした")
+                return
+            }
+            self.uncertainManualIDs.insert(key)
+            handle.write(data + Data("\n".utf8))
+            do {
+                try handle.synchronize()
+                self.uncertainManualIDs.remove(key)
+                self.confirmedManualIDs.insert(key)
+                if isCurrentFile { self.count(event) }
+                done(true, nil)
+            } catch { done(false, error.localizedDescription) }
+        }
+    }
+
+    /// Family-authored detail is written separately; the original observation event is immutable.
+    func amendMark(tMs: Int64, detail: String?, detailAt: Int64, enteredAtMs: Int64?, done: @escaping (Bool) -> Void = { _ in }) {
+        queue.async {
+            guard let name = self.fileName else { done(false); return }
             let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(name)
-            guard let shift = MarkFile.amendInPlace(handle: h, url: url, offset: off, tMs: tMs, detail: detail, detailAt: detailAt) else { done(false); return }
-            for (k, v) in self.markOffsets where v > off { self.markOffsets[k] = UInt64(Int64(v) + shift) }   // 後ろの印の行の始まりもずれる
-            done(true)
+            do {
+                let id = "mark:\(tMs)"
+                var record = try FamilyRecordFile.load(for: url).first { $0.id == id }
+                    ?? FamilyRecord(id: id, occurredAtMs: tMs, enteredAtMs: enteredAtMs, updatedAtMs: detailAt,
+                                    category: "家族の気づき・解釈", prompt: nil)
+                var reference = record.observationReference ?? FamilyObservationReference()
+                if reference.recordingId == nil, self.startedMs != Int64.max { reference.recordingId = String(self.startedMs) }
+                if reference.personId == nil { reference.personId = self.personId }
+                if reference.eventId == nil { reference.eventId = id }
+                record.observationReference = reference
+                record.interpretation = detail
+                record.updatedAtMs = detailAt
+                try FamilyRecordFile.save(record, for: url)
+                done(true)
+            } catch { done(false) }
         }
     }
 
@@ -327,17 +418,46 @@ final class SessionLogger {
         }
     }
 
+    /// Captures the active file identity without exposing a later session's URL to a live note.
+    func activeRecordingTarget() -> (url: URL, recordingId: String, personId: String?, startedMs: Int64)? {
+        queue.sync {
+            guard handle != nil, let fileName, startedMs != .max else { return nil }
+            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(fileName)
+            return (url, String(startedMs), personId, startedMs)
+        }
+    }
+
+    /// Last actually written frame for this exact capture, including recently closed captures.
+    func latestFrameMs(recordingId: String) -> Int64? {
+        queue.sync {
+            if handle != nil, startedMs != .max, String(startedMs) == recordingId { return lastFrameMs }
+            return closedFrameEnds[recordingId]
+        }
+    }
+
     /// ファイルを閉じて、このセッションの要約を返す
     func finish() -> SessionSummary? {
+        finishWithCounts()?.summary
+    }
+
+    func finishWithCounts(endReason: String = "normal") -> FinishCounts? {
         queue.sync {
             guard let h = handle, let name = fileName else { return nil }
             try? h.close()
             handle = nil
-            markOffsets = [:]
-            let s = stats.summary(file: name, startedMs: startedMs == .max ? nil : startedMs, recovered: false)
+            if startedMs != .max, let lastFrameMs {
+                closedFrameEnds[String(startedMs)] = lastFrameMs
+                if closedFrameEnds.count > 32 {
+                    for key in closedFrameEnds.keys.sorted().prefix(closedFrameEnds.count - 32) { closedFrameEnds.removeValue(forKey: key) }
+                }
+            }
+            let s = stats.summary(file: name, startedMs: startedMs == .max ? nil : startedMs,
+                                  recovered: false, endReason: endReason)
+            let result = FinishCounts(summary: s, audioRows: audioRows, speakerRows: speakerRows)
             startedMs = .max
             stats = SessionStats()
-            return s
+            audioRows = 0; speakerRows = 0
+            return result
         }
     }
 

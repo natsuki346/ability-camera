@@ -11,10 +11,49 @@ enum CareScene: String, CaseIterable, Identifiable {
 /// どちらの普段で比べているか（v1.2〜）
 enum BaselineSource: String { case today, saved }
 
+struct ManualSaveMessage: Equatable {
+    let text: String
+    let isFailure: Bool
+    var eventKind: String? = nil
+}
+
+private struct PendingManualSave {
+    let operationID: String
+    let event: EventRecord
+    let successText: String
+    let outgoing: LiveEvent?
+    let sourceURL: URL
+    let recordingId: String
+    let remoteViewerID: String?
+}
+
+private struct ActiveCaregiverVoiceCapture {
+    enum Kind: Equatable { case registration, identificationTest }
+    let token: UUID
+    let caregiverID: String
+    let kind: Kind
+    let startedAtMs: Int64
+    let startingValidS: Double
+    var attemptID: String?
+    var testID: String?
+    var partial: SpeakerEnrollPartial?
+    var validS: Double = 0
+    var lastSavedSecond = -1
+}
+
+private struct PendingCaregiverVoicePreparation {
+    let token: UUID
+    let caregiverID: String
+    let kind: ActiveCaregiverVoiceCapture.Kind
+    let attemptID: String?
+    let testID: String?
+}
+
 @MainActor
 final class AnalysisModel: ObservableObject {
     @Published var running = false           // セッションの記録中（ファイルが開いている。裏に回って5秒以内も含む）
     @Published var cameraActive = false
+    @Published private(set) var cameraInterruptionReason: String?
     @Published var sessionStartedAt: Date?   // 画面の上の経過時間
     @Published var sessions: [SessionSummary] = []   // これまでの記録（新しい順）
     @Published var status = "記録の準備中…"
@@ -22,7 +61,13 @@ final class AnalysisModel: ObservableObject {
     @Published var fps: Double?
     @Published var procMs: Double?
     @Published var latMs: Double?
+    private(set) var latestAnalysisAt: Date?
     @Published var rmsDb: Float?
+    @Published private(set) var audioLevelHistory = AudioLevelHistory()
+    @Published private(set) var speakerCandidateIntervals: [SpeakerCandidateInterval] = []
+    @Published private(set) var latestFaceMeasurementAt: CFTimeInterval?
+    @Published private(set) var f0MeasurementAt: CFTimeInterval?
+    @Published private(set) var audioInputAvailable = false
     @Published var f0Hz: Float?
     @Published var meterZ: [Metric: Double] = [:]          // 「いま」の小さいメーター：指標ごとの今の z
     @Published var diffMetrics: [Metric: Bool] = [:]       // 違いとして出ている指標（値は「上」か）
@@ -34,6 +79,8 @@ final class AnalysisModel: ObservableObject {
     @Published var baselineReady = false      // 今日の普段を記録し終えた
     @Published var comparing: BaselineSource? // いつもとの違いを比べている普段（nil：まだ比べていない）
     @Published var savedFromMs: Int64?        // 保存した普段で比べているとき、その普段を保存した日時
+    @Published private(set) var savedBaselineCamera: String?
+    @Published private(set) var savedBaselineUsesOtherCamera = false
     @Published var askResave = false          // 「この普段で保存し直しますか？」を聞く（画面に出して取った今日の普段を、取り終えたとき）
     @Published var maxFaces = 2               // 一度に探す顔の数（解析コマ/秒が落ちたら1）
     @Published var analyzedRatio: Double?     // 直近10秒で、カメラから解析に渡したコマのうち解析できた割合
@@ -48,20 +95,33 @@ final class AnalysisModel: ObservableObject {
     @Published var voiceRetaking = false      // 声の普段だけを取り直している（v1.9.3〜：この間は声の高さの範囲を使わず、口の動きだけで本人の声を数える）
     @Published var voiceSpreadWide = false    // 比べている保存した声の普段の声の高さのばらつきが大きい（v1.9.1〜、取り直せます）
     @Published var speakerEnrollNote: String?  // 撮る側の「いま」：声の登録の進み具合・登録した（v1.10.1〜）
+    @Published private(set) var caregiverVoiceCaptureStatus: CaregiverVoiceCaptureStatus?
     @Published var voiceWait: String?         // 声の普段の進み具合が3秒増えていない理由（v1.6.2〜、VoiceWaitTracker）
     @Published var pitchRatio: Double?        // 「数字」：声の高さが取れた割合（直近10秒、声が出ていたときのうち。v1.6.2〜）
     @Published var insufficient: [Metric] = []  // データ不足で比べない指標
     @Published var differences: [String] = []
     @Published var diffTargets: [DiffTarget] = []    // differences と同じ順の種類（文字の印の色、v1.10.5〜）
     @Published var diffItems: [DiffItem] = []        // differences と同じ順の種類・向き・続いている秒数（「いま」の状態のカード、v1.14〜）
+    @Published private(set) var recentEndedChanges: [DiffSegment] = []
     @Published var faceReadable = true
     @Published var scene: CareScene?
     @Published var markMessage: String?
+    @Published var familyNoteMessage: String?
+    @Published private(set) var savedMarkCount = 0
+    @Published private(set) var savedSceneCount = 0
+    @Published private(set) var savedFamilyNoteCount = 0
+    @Published private(set) var unconfirmedFamilyNoteCount = 0
+    @Published private(set) var unknownFamilyReviewCount = 0
+    @Published var manualSaveMessage: ManualSaveMessage?
+    @Published private(set) var sceneSaveMessage: ManualSaveMessage?
+    @Published private(set) var sessionReview: SessionReviewOutcome?
+    @Published private(set) var currentRecordingId: String?
     @Published var meshEnabled = true
     @Published var mesh: FaceMesh?           // 顔が読めないときは nil（古い網目を残さない）
     @Published var faceShape: [String: Double]?   // 顔の絵用に約0.2秒でならした値。読めないときは nil
     @Published var meshLagMs: Double?        // 撮影→網目を出すまで（解析の遅れ＋画面の間引き）
     @Published var lensInUse: CameraLens?    // 今使っているカメラ（設定で超広角を選んでも、無い端末では広角）
+    @Published private(set) var defaultBaselineID: String?
     /// 家族の印を押したあとに数秒出す「詳しく（任意）」（v1.13〜。快・不快のときだけ）
     @Published var markDetailPrompt: (tMs: Int64, mark: Mark, options: [String])?
     static let markDetailSeconds = 10.0   // v1.14〜 10秒（v1.13 は 6秒）。押したら消える
@@ -69,14 +129,140 @@ final class AnalysisModel: ObservableObject {
     private var pastMarks = PastMarks()                                      // 前に同じ組み合わせのとき、家族が付けた印（v1.13〜）
     @Published var startNote: String?        // 記録を始められなかった理由（「だれを記録しますか」の下に出す、v1.11〜）
     @Published var previewFace: Bool?        // 記録を始める前の画面：顔が映っているか（v1.11.1〜。カメラが動いていなければ nil）
+    @Published private(set) var faceRegistrationPersonID: String?
+    @Published private(set) var faceRegistrationProgress: FaceRegistrationProgress?
+    @Published private(set) var faceRegistrationResult: FaceRegistrationScan?
+    @Published private(set) var faceRegistrationSaveMessage: String?
     private var lastPreviewFaceHost: CFTimeInterval = -.infinity
     /// 記録中か（MediaPipe のスレッドから読む）。記録を始める前は、コマを記録・判定・見る側に流さず、顔が映っているかだけを見る
     private let recordingFlag = LockedFlag()
+    private var faceRegistrationAccumulator: FaceRegistrationAccumulator?
+    private var minimumCurrentCameraCaptureMs = Int.min
 
     let camera = CameraManager()
     private let face = FaceAnalyzer()
     private let audio = AudioAnalyzer()
+    var audioForFamilyNotes: AudioAnalyzer { audio }
     private let logger = SessionLogger()
+    private let familyNoteSaveQueue = DispatchQueue(label: "abilitycam.viewer-family-note-save", qos: .userInitiated)
+    private var pendingManualSaves: [String: PendingManualSave] = [:]
+    private var failedManualSaveIDs: [String] = []
+    private var manualSaveErrors: [String: String] = [:]
+    private var savedFamilyRecordRecordingIDs: [String: String] = [:]
+    private var familyRecordReviewStates: [String: String] = [:]
+
+    /// Freeze the selected person, active Cam file, and operation time at the live-note button press.
+    func makeLiveFamilyNoteTarget() -> LiveFamilyNoteTarget? {
+        guard running else { return nil }
+        let eventAtMs = Self.nowMs()
+        guard let active = logger.activeRecordingTarget() else { return nil }
+        let latestCameraAtMs = latestAnalysisAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        return LiveFamilyNoteTarget.make(sourceURL: active.url, recordingId: active.recordingId,
+            personId: active.personId, sessionStartedAtMs: active.startedMs, eventAtMs: eventAtMs,
+            latestCameraAtMs: latestCameraAtMs, microphoneAvailable: audioInputAvailable)
+    }
+
+    func latestObservedFrameMs(for recordingId: String) -> Int64? {
+        logger.latestFrameMs(recordingId: recordingId)
+    }
+
+    /// Begin a profile-linked, 30-second face-detection acquisition check before recording.
+    func startFaceRegistrationScan(for personID: String) -> Bool {
+        guard !running, cameraActive, cameraInterruptionReason == nil, camera.session.isRunning,
+              faceRegistrationAccumulator == nil,
+              PersonStore.shared.people.contains(where: { $0.id == personID }) else { return false }
+        let hostNow = CACurrentMediaTime()
+        faceRegistrationPersonID = personID
+        faceRegistrationResult = nil
+        faceRegistrationSaveMessage = nil
+        faceRegistrationProgress = FaceRegistrationProgress(elapsedS: 0, analyzedFrames: 0, faceDetectedFrames: 0)
+        faceRegistrationAccumulator = FaceRegistrationAccumulator(startedAtMs: Self.nowMs(), startedAtHost: hostNow,
+            durationS: 30, camera: (lensInUse ?? camera.lens).rawValue)
+        return true
+    }
+
+    /// The registration sheet uses the same camera selection as observation.
+    /// A lens change ends the current scan before any frames from the new input arrive.
+    func selectFaceRegistrationCamera(_ lens: CameraLens) {
+        UserDefaults.standard.set(lens.rawValue, forKey: "cameraLens")
+        applyLens()
+    }
+
+    /// Called by the scan sheet's lightweight timer; also closes the fixed 30-second window.
+    func refreshFaceRegistrationScan() {
+        guard let accumulator = faceRegistrationAccumulator else { return }
+        let progress = accumulator.progress(nowHostTime: CACurrentMediaTime())
+        faceRegistrationProgress = progress
+        if progress.elapsedS >= accumulator.durationS { finishFaceRegistrationScan() }
+    }
+
+    func finishFaceRegistrationScan(outcome: FaceRegistrationScan.Outcome? = nil) {
+        guard let accumulator = faceRegistrationAccumulator, let personID = faceRegistrationPersonID else { return }
+        let nowHost = CACurrentMediaTime()
+        let result = accumulator.finish(endedAtMs: Self.nowMs(), nowHostTime: nowHost, outcome: outcome)
+        faceRegistrationAccumulator = nil
+        faceRegistrationResult = result
+        faceRegistrationProgress = FaceRegistrationProgress(elapsedS: result.durationS,
+            analyzedFrames: result.analyzedFrames, faceDetectedFrames: result.faceDetectedFrames)
+        faceRegistrationSaveMessage = "保存中"
+        PersonStore.shared.saveFaceRegistration(personID, scan: result) { [weak self] saved, reason in
+            guard let self, self.faceRegistrationResult?.id == result.id else { return }
+            self.faceRegistrationSaveMessage = saved
+                ? "初期顔スキャンとデフォルト基準線を保存しました"
+                : "デフォルト顔基準線の登録が完了しませんでした：\(reason ?? "理由不明")"
+        }
+    }
+
+    func retryFaceRegistrationSave() {
+        guard let personID = faceRegistrationPersonID, let result = faceRegistrationResult else { return }
+        faceRegistrationSaveMessage = "保存中"
+        PersonStore.shared.saveFaceRegistration(personID, scan: result) { [weak self] saved, reason in
+            guard let self, self.faceRegistrationResult?.id == result.id else { return }
+            self.faceRegistrationSaveMessage = saved
+                ? "初期顔スキャンとデフォルト基準線を保存しました"
+                : "デフォルト顔基準線の登録が完了しませんでした：\(reason ?? "理由不明")"
+        }
+    }
+
+    private func recordFaceRegistrationResult(_ result: FaceAnalyzer.Result) {
+        guard var accumulator = faceRegistrationAccumulator else { return }
+        let hostTime = Double(result.captureMs) / 1000
+        accumulator.addResult(faceDetected: result.face, captureHostTime: hostTime)
+        if result.face { accumulator.addFeatures(Self.faceValues(result), captureHostTime: hostTime) }
+        faceRegistrationAccumulator = accumulator
+    }
+
+    /// Count a family note only after its sidecar has been saved and read back by the editor.
+    func familyRecordWasSaved(_ record: FamilyRecord) {
+        guard record.recordKind == "family_note",
+              let recordingId = record.observationReference?.recordingId else { return }
+        let priorRecordingId = savedFamilyRecordRecordingIDs[record.id]
+        let priorState = familyRecordReviewStates[record.id]
+        if priorRecordingId == nil { savedFamilyRecordRecordingIDs[record.id] = recordingId }
+        familyRecordReviewStates[record.id] = record.reviewStatus ?? "unknown"
+        if recordingId == currentRecordingId {
+            if priorRecordingId != recordingId { savedFamilyNoteCount += 1 }
+            if priorState == "unconfirmed" { unconfirmedFamilyNoteCount = max(0, unconfirmedFamilyNoteCount - 1) }
+            if priorState == "unknown" { unknownFamilyReviewCount = max(0, unknownFamilyReviewCount - 1) }
+            if record.reviewStatus == "unconfirmed" { unconfirmedFamilyNoteCount += 1 }
+            if record.reviewStatus == nil { unknownFamilyReviewCount += 1 }
+            familyNoteMessage = "気づきを保存しました（\(Self.clockText(record.updatedAtMs ?? record.enteredAtMs ?? record.eventAtMs))）"
+        }
+        if var review = sessionReview, review.recordingId == recordingId {
+            if priorRecordingId != recordingId { review.familyNotes = (review.familyNotes ?? 0) + 1 }
+            if priorState == "unconfirmed" { review.unconfirmedFamilyRecords = max(0, (review.unconfirmedFamilyRecords ?? 0) - 1) }
+            if priorState == "unknown" { review.unknownFamilyReviewRecords = max(0, (review.unknownFamilyReviewRecords ?? 0) - 1) }
+            if record.reviewStatus == "unconfirmed" { review.unconfirmedFamilyRecords = (review.unconfirmedFamilyRecords ?? 0) + 1 }
+            if record.reviewStatus == nil { review.unknownFamilyReviewRecords = (review.unknownFamilyReviewRecords ?? 0) + 1 }
+            sessionReview = review
+        }
+    }
+
+    private static func clockText(_ ms: Int64?) -> String {
+        guard let ms else { return "時刻不明" }
+        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
     let link = CameraLink()                  // 見る側（iPad / Mac）へ状態を送る
     private let video = VideoSender()        // 見る側へ映像（設定でオンのときだけ）
     private var lastLiveSent: CFTimeInterval = 0
@@ -90,8 +276,7 @@ final class AnalysisModel: ObservableObject {
     private var startHost: CFTimeInterval = 0
     private var activating = false
     private var micOn = false
-    private var finalizeTask: Task<Void, Never>?
-    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var hadMicrophoneInput = false
     private var recoveryDone = false
     private var meshLagSum = 0.0, meshN = 0
     private var shapeSmooth: [String: Double] = [:], lastShapeT = -Double.infinity
@@ -157,6 +342,7 @@ final class AnalysisModel: ObservableObject {
     private var resaveAccepted = false                        // このセッションで「保存し直す」を選んだ（あとで集め終えた声の普段も保存し直す）
     private var comparingVoice: BaselineSource?               // 声を比べている普段（nil：まだ集めている）
     private var usedFace: (startedMs: Int64, metrics: [String: BaselineRecord.Stat])?   // 今比べている表情の普段
+    private var activeSavedFaceBaseline: SavedBaseline?
     private var usedVoice: [String: BaselineRecord.Stat]?     // 今比べている声の普段
     private var voiceStats: [Metric: Welford] = [:]           // 声の普段（本人の声のコマだけ）
     private var voiceValidS = 0.0, voicePrevT: Double?, voiceStartMs: Int64 = 0, voiceDone = false
@@ -172,6 +358,10 @@ final class AnalysisModel: ObservableObject {
     private var speakerOn = false
     private var speakerEnroll: (id: String, partial: SpeakerEnrollPartial, retake: Bool, collect: SpeakerEnrollCollect)?
     private var speakerEnrollSavedSec = -1
+    private var caregiverVoiceCapture: ActiveCaregiverVoiceCapture?
+    private var caregiverVoiceFeed: SpeakerFeed?
+    private var caregiverVoicePreparationToken: UUID?
+    private var pendingCaregiverVoicePreparation: PendingCaregiverVoicePreparation?
     private var speakerOther = SpeakerOtherVoice()        // 「本人以外の声」を声紋で（v1.10.5〜）
     private var otherVoiceSourceLogged: String?           // 記録に書いた other_voice_source（変わったら書く）
     private var speakerTally = SpeakerEnrollTally()   // 登録を始めてから計算した声と、数えなかった理由ごとの秒数（v1.10.3〜、speaker_enroll_progress）
@@ -197,7 +387,6 @@ final class AnalysisModel: ObservableObject {
     static let baselineYawLimit = 35.0
     static let baselineWarmup = 5.0       // 開いてから最初の5秒は数えない（ポケットに入れる間）
     static let minSamples = 30
-    static let resumeGraceSeconds = 5.0   // 裏に回ってからこの秒数以内に戻れば、同じセッションを続ける
 
     // MARK: セッション（開いたら人を選んで記録し、裏に回ったら閉じて要約する）
 
@@ -207,18 +396,23 @@ final class AnalysisModel: ObservableObject {
         #endif
         // 記録する人（v1.11〜）：選んだらその人で始める。記録中なら今の記録を閉じてから新しく始める（1本の記録には1人だけ）
         PersonStore.shared.onStartRecording = { [weak self] id, lens in self?.startRecording(personID: id, lens: lens) }
+        audio.onLevel = { [weak self] at, db in
+            Task { @MainActor in self?.recordAudioLevel(at: at, rmsDB: db) }
+        }
     }
 
     /// 人を選んだ：その人で記録を始める。lens：カメラも変える（v1.11.3〜、設定で記録中に変えたとき）。
     /// 記録中なら、今の記録を閉じてから（カメラは止めずに）新しい記録にする（1本の記録には1人・1つのカメラ。設定で「いまの記録を閉じて、新しく始めますか？」に「はい」）
     func startRecording(personID id: String, lens: CameraLens? = nil) {
         Task {
+            cancelCaregiverVoicePreparation(reason: "観察を開始したため準備を中断しました")
+            if caregiverVoiceCapture != nil { stopCaregiverVoiceCapture(reason: "観察を開始したため登録を中断しました") }
             while activating { try? await Task.sleep(for: .milliseconds(50)) }
             activating = true
             defer { activating = false }
             if running {
-                if micOn { audio.stop() }   // startSession でつなぎ直す
-                finalizeSession()
+                if micOn { audio.stop(); audioInputAvailable = false }   // startSession でつなぎ直す
+                finalizeSession(endReason: "recording_replaced")
             }
             if let lens, lens.rawValue != CameraLens.selected.rawValue {
                 UserDefaults.standard.set(lens.rawValue, forKey: "cameraLens")
@@ -238,8 +432,8 @@ final class AnalysisModel: ObservableObject {
     /// 「記録を終える」（v1.11.2〜）：記録を閉じ、マイクを止めて、最初の画面（だれを記録しますか）に戻る。カメラは顔が映っているかを見るために動かしたまま
     func endRecording() {
         guard running else { return }
-        if micOn { audio.stop() }
-        finalizeSession()   // カメラは止めない（「だれを記録しますか」の映像に使う）
+        if micOn { audio.stop(); audioInputAvailable = false }
+        finalizeSession(endReason: "normal")   // カメラは止めない（「だれを記録しますか」の映像に使う）
         UIApplication.shared.isIdleTimerDisabled = false
         PersonStore.shared.awaitingPerson = true
     }
@@ -325,11 +519,7 @@ final class AnalysisModel: ObservableObject {
         guard !activating else { return }
         activating = true
         defer { activating = false }
-        if let t = finalizeTask {   // 5秒以内に戻った（通知を見た、など）→ 同じセッションを続ける
-            t.cancel(); finalizeTask = nil
-            endBackgroundTask()
-        }
-        // 5秒以内なら同じセッション。そうでなければ、記録は自動で始めず「だれを記録しますか」を出す（v1.11〜。人を選ぶと startRecording）
+        // 背景移行時に記録を確定する。復帰時は記録を自動再開せず、人の選択と開始操作を待つ。
         if running {
             await resumeSession()
         } else {
@@ -345,37 +535,34 @@ final class AnalysisModel: ObservableObject {
         }
     }
 
-    /// アプリが裏に回った：カメラとマイクを止め、5秒たっても戻らなければファイルを閉じて要約する
+    /// アプリが実際に背景へ移った時点で取得を止め、記録を中断として確定する。
     func appEnteredBackground() {
-        writeAppState("background")   // v1.19〜（5秒以内に戻れば同じ記録のまま、その間のコマが無い）
+        cancelCaregiverVoicePreparation(reason: "アプリがバックグラウンドへ移ったため準備を中断しました")
+        if caregiverVoiceCapture != nil { stopCaregiverVoiceCapture(reason: "アプリがバックグラウンドへ移ったため中断しました") }
+        writeAppState("background")
         link.stop()   // 裏に回るとつながりは切れる。戻ったら、見る側が自動でつなぎ直す
         video.configure(enabled: false, interval: VideoSender.fastest)
         videoSending = false
         stopCamera()
         guard running else { return }
-        if micOn { audio.stop() }
+        if micOn { audio.stop(); audioInputAvailable = false }
         rmsDb = nil; f0Hz = nil
+        f0MeasurementAt = nil
         // 登録している途中なら、裏に回った時点の数えを書いておく（v1.10.3〜。このあと閉じられずに終わっても、取りこぼしが分かるように）
         if let en = speakerEnroll { writeEnrollProgress(en, tMs: Self.nowMs(), score: nil) }
         logger.flush()
         UIApplication.shared.isIdleTimerDisabled = false
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "finish-session") { [weak self] in
-            // 裏で動ける時間が尽きそうなら、待たずに閉じる（main スレッドで呼ばれる）
-            MainActor.assumeIsolated { self?.finalizeSession() }
-        }
-        finalizeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.resumeGraceSeconds))
-            guard !Task.isCancelled else { return }
-            self?.finalizeSession()
-        }
+        finalizeSession(endReason: "background_interrupted")
     }
 
     /// 役割を「見る側」に変えたとき：すぐ止めて、記録を閉じて要約する
-    func shutdown() {
+    func shutdown(endReason: String = "role_changed") {
+        cancelCaregiverVoicePreparation(reason: "画面を切り替えたため準備を中断しました")
+        if caregiverVoiceCapture != nil { stopCaregiverVoiceCapture(reason: "画面を切り替えたため中断しました") }
         link.stop()
         stopCamera()
-        if running, micOn { audio.stop() }
-        finalizeSession()
+        if running, micOn { audio.stop(); audioInputAvailable = false }
+        finalizeSession(endReason: endReason)
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -390,9 +577,31 @@ final class AnalysisModel: ObservableObject {
         let setting = UserDefaults.standard.bool(forKey: "speakerRecord")
         guard speakerOn else { return ["speaker_on": false, "speaker_setting": setting] }
         let selected = PersonStore.shared.selectedID
-        let enrolled = PersonStore.shared.people.filter { $0.speaker?.model == SpeakerCriteria.model }
+        let caregiverProfiles = CaregiverStore.shared.voiceSpeakerProfiles()
+        let compatibleCaregiverProfiles = caregiverProfiles.filter { $0.speaker?.model == SpeakerCriteria.model }
+        let subjectRelationships = CaregiverRelationshipStore.shared.relationships.filter { $0.subjectID == selected }
+        let linkedCaregiverIDs = Set(subjectRelationships.map(\.caregiverID))
+        let linkedCaregiverProfiles = caregiverProfiles.filter { linkedCaregiverIDs.contains($0.id) }
+        let compatibleLinkedVoiceCount = compatibleCaregiverProfiles.filter { linkedCaregiverIDs.contains($0.id) }.count
+        let personEntries = PersonStore.shared.people.filter { $0.id == selected && $0.speaker?.model == SpeakerCriteria.model }
             .map { ["id": $0.id, "role": $0.id == selected ? "self" : "family"] }
+        let caregiverEntries = compatibleCaregiverProfiles
+            .map { ["id": $0.id, "role": "caregiver"] }
+        let enrolled = personEntries + caregiverEntries
         return ["speaker_on": true, "speaker_setting": setting, "speaker_model": SpeakerCriteria.model, "speaker_voiced_floor_db": Double(SpeakerCriteria.voicedFloorDb), "speaker_enrolled": enrolled,
+                "speaker_roster_status": SpeakerCandidateClassifier.rosterDiagnosticStatus(
+                    subjectSelected: selected != nil, caregiverProfileCount: caregiverProfiles.count,
+                    compatibleCaregiverVoiceCount: compatibleCaregiverProfiles.count),
+                "speaker_candidate_scope": "all_compatible_caregivers_plus_selected_subject",
+                // Retain legacy relationship diagnostics for old JSONL consumers; these
+                // fields describe relationships only and no longer gate matching.
+                "speaker_relationship_count": subjectRelationships.count,
+                "speaker_linked_profile_count": linkedCaregiverProfiles.count,
+                "speaker_linked_current_model_voice_count": compatibleLinkedVoiceCount,
+                "speaker_unlinked_current_model_voice_count": compatibleCaregiverProfiles.count - compatibleLinkedVoiceCount,
+                "speaker_caregiver_profile_count": caregiverProfiles.count,
+                "speaker_caregiver_current_model_voice_count": compatibleCaregiverProfiles.count,
+                "speaker_subject_current_model_voice_available": personEntries.isEmpty ? false : true,
                 "speaker_hop_s": SpeakerCriteria.hopS, "speaker_max_span_s": SpeakerCriteria.maxSpanS,
                 "speaker_self_threshold": SpeakerCriteria.selfThreshold, "speaker_short_window_ms": SpeakerCriteria.shortWindowMs,
                 "speaker_rel_min_score": SpeakerCriteria.relMinScore, "speaker_rel_margin": SpeakerCriteria.relMargin,   // self_by_speaker_rel（v1.11〜）
@@ -405,8 +614,8 @@ final class AnalysisModel: ObservableObject {
         audio.speaker = UserDefaults.standard.bool(forKey: "speakerRecord") ? SpeakerFeed() : nil
         speakerOn = audio.speaker != nil
         PersonStore.shared.speakerInSession = speakerOn
-        audio.speaker?.onEmbedding = { [weak self] endMs, span, timing, f0r, e in
-            Task { @MainActor in self?.speakerResult(endMs: endMs, spanS: span, timing: timing, f0Ratio: f0r, embedding: e) }
+        audio.speaker?.onEmbedding = { [weak self] endMs, endAt, span, timing, f0r, e in
+            Task { @MainActor in self?.speakerResult(endMs: endMs, endAt: endAt, spanS: span, timing: timing, f0Ratio: f0r, embedding: e) }
         }
         // モデルを読み込んだら、どこで動かす予定かを記録に書く（v1.10.2〜、iPhone で Neural Engine を使っているかを確かめる）
         // v1.10.3〜：モデルはアプリの中で1回だけ読み込む。cached：前に読み込んだものを使った（load_ms はそのときの読み込みにかかった時間）
@@ -448,8 +657,16 @@ final class AnalysisModel: ObservableObject {
         } else {
             note = "（マイクの許可がないため、声は記録していません）"
         }
+        audioInputAvailable = micOn
+        hadMicrophoneInput = micOn
+        sessionReview = nil
         resetLive()
         scene = nil; markMessage = nil
+        savedMarkCount = 0; savedSceneCount = 0; savedFamilyNoteCount = 0
+        unconfirmedFamilyNoteCount = 0; unknownFamilyReviewCount = 0
+        currentRecordingId = logger.activeRecordingTarget()?.recordingId
+        familyNoteMessage = nil
+        if pendingManualSaves.isEmpty { manualSaveMessage = nil }
         diffCount = 0
         graph.reset()
         link.headTurns = []   // 見る側の「直近の顔の向き」は、セッションごと
@@ -494,15 +711,21 @@ final class AnalysisModel: ObservableObject {
 
     private func resumeSession() async {
         guard !cameraActive, await startCamera() else { return }
-        if micOn { try? audio.start() }
+        if micOn {
+            do { try audio.start(); audioInputAvailable = true; hadMicrophoneInput = true }
+            catch { audioInputAvailable = false }
+        }
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
     /// ファイルを閉じて、要約を sessions.jsonl に足す
-    private func finalizeSession() {
-        finalizeTask?.cancel(); finalizeTask = nil
+    private func finalizeSession(endReason: String) {
         cancelCues()   // 試すモードの途中なら、やめる（v1.18〜）
         if running {
+            engine.interruptVoiceOn(endReason: .recordingEnded)
+            if engine.processedT.isFinite {
+                updateDifferences(latestT: engine.processedT, faceReadable: faceReadable)
+            }
             stopSpeakerEnroll()   // 途中まで集めた声の登録は残す（取り直しなら捨てる）
             engine.coDet.flush(); writeCoChanges(atEnd: true)   // 続いている重なりのできごと（v1.12〜）
             engine.coDet = CoChangeDetector(); eyesRatio.reset()
@@ -517,7 +740,8 @@ final class AnalysisModel: ObservableObject {
             PersonStore.shared.inSession = false
             sessionStartedAt = nil
             baselineSec = nil; baselineReady = false; differences = []; diffTargets = []; diffItems = []; insufficient = []
-            comparing = nil; savedFromMs = nil; askResave = false; todayBaseline = nil; todayShown = false
+            comparing = nil; savedFromMs = nil; savedBaselineCamera = nil; savedBaselineUsesOtherCamera = false
+            activeSavedFaceBaseline = nil; askResave = false; todayBaseline = nil; todayShown = false
             missingInSaved = []; missingFilled = false; flatMetrics = []; geoWaitingToday = false
             todayVoice = nil; resaveAccepted = false; comparingVoice = nil; usedFace = nil; usedVoice = nil; voiceSec = nil; otherVoice = false; selfVoiceNow = false
             voiceWait = nil; voiceSpreadWide = false; voiceRetake = false; voiceRetaking = false; speakerEnrollNote = nil
@@ -525,23 +749,37 @@ final class AnalysisModel: ObservableObject {
             PersonStore.shared.voiceRestarting = nil
             liveZ = [:]; liveDiffs = []; link.baseline = nil; link.headTurns = []
             scene = nil; markMessage = nil
-            if let s = logger.finish() {
+            if let finished = logger.finishWithCounts(endReason: endReason) {
+                let s = finished.summary
+                var summarySaved = false
+                var summarySaveError: String?
                 do {
                     try SessionStore.append(s)
                     status = "記録を整理しました: \(s.file)"
+                    summarySaved = true
                 } catch {
                     status = "記録の要約を保存できませんでした: \(error.localizedDescription)"
+                    summarySaveError = error.localizedDescription
                 }
+                let source = SessionStore.dir.appendingPathComponent(s.file)
+                var familyNotes: Int?
+                var unconfirmed: Int?
+                var reviewUnknown: Int?
+                do {
+                    let family = try FamilyRecordFile.load(for: source).filter { $0.recordKind == "family_note" }
+                    familyNotes = family.count
+                    unconfirmed = family.filter { $0.reviewStatus == "unconfirmed" }.count
+                    reviewUnknown = family.filter { $0.reviewStatus == nil }.count
+                } catch { familyNotes = nil; unconfirmed = nil; reviewUnknown = nil }
+                sessionReview = SessionReviewOutcome(summary: s, audioRows: finished.audioRows,
+                    speakerRows: finished.speakerRows, hadMicrophoneInput: hadMicrophoneInput,
+                    familyNotes: familyNotes, unconfirmedFamilyRecords: unconfirmed,
+                    unknownFamilyReviewRecords: reviewUnknown, summarySaved: summarySaved,
+                    summarySaveError: summarySaveError,
+                    pendingManualWrites: pendingManualSaves.values.filter { $0.recordingId == String(s.startedMs) }.count)
             }
             sessions = SessionStore.load()
         }
-        endBackgroundTask()
-    }
-
-    private func endBackgroundTask() {
-        guard bgTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(bgTask)
-        bgTask = .invalid
     }
 
     /// 前回、要約を作る前に終了されたファイルを整理する（重いので裏のスレッドで）
@@ -565,7 +803,6 @@ final class AnalysisModel: ObservableObject {
             return false
         }
         // 解析に渡す映像の向き・鏡（v1.6.1〜）：鏡なら記録の値を直す。横長の映像が届いたら回転を決め直す
-        camera.onOrientation = { [weak face] m in face?.setMirrored(m) }
         // コマが来なくなる理由（v1.19〜）：回転の組み直し・カメラの割り込み
         camera.onRotationChange = { [weak self] _ in MainActor.assumeIsolated { self?.noteGap("rotation") } }
         camera.onInterruption = { [weak self] reason in MainActor.assumeIsolated { self?.cameraInterrupted(reason) } }
@@ -584,7 +821,10 @@ final class AnalysisModel: ObservableObject {
             // 記録を始める前（だれを記録しますか）：顔が映っているかだけを見る。記録・声の判定・見る側には流さない（v1.11.1〜）
             guard recordingFlag.get() else {
                 let found = r.face
-                Task { @MainActor in self?.previewFrame(face: found) }
+                Task { @MainActor in
+                    self?.previewFrame(face: found)
+                    self?.recordFaceRegistrationResult(r)
+                }
                 return
             }
             let a = audio.current
@@ -608,6 +848,7 @@ final class AnalysisModel: ObservableObject {
                                     rollDeg: r.pose.map { round1($0.roll) },
                                     faceCx: r.box.map { round4($0.cx) }, faceCy: r.box.map { round4($0.cy) },
                                     faceW: r.box.map { round4($0.w) }, voiceSelf: Nullable(voiceSelf))
+            frame.audioAvailable = a.at > 0
             if voiceSelf != nil {
                 frame.voiceSelfReason = dec.reason?.rawValue
                 frame.voiceCorr = r2(dec.corr); frame.voiceCorrOther = r2(dec.corrOther); frame.voiceMatch = dec.match?.rawValue
@@ -622,16 +863,24 @@ final class AnalysisModel: ObservableObject {
         audio.onBlocks = { [weak logger] t, step, db in logger?.write(AudioRecord(tMs: t, blockMs: step, rmsDb: db), notBefore: t) }
         let video = self.video, link = self.link
         video.onJPEG = { [weak link] d in link?.sendVideo(d) }
-        camera.onFrame = { [weak face, weak video] sb in
-            face?.process(sb)
+        camera.onFrame = { [weak face, weak video] sb, analysisMirrored in
+            face?.process(sb, analysisMirrored: analysisMirrored)
             video?.offer(sb)
         }
-        if link.onViewerEvent == nil {
-            link.onViewerEvent = { [weak self] e, name, corrected in self?.applyViewerEvent(e, by: name, clockCorrected: corrected) }
+        if link.onViewerEventWithID == nil {
+            link.onViewerEventWithID = { [weak self] e, name, corrected, viewerID in
+                self?.applyViewerEvent(e, by: name, clockCorrected: corrected, viewerID: viewerID)
+            }
+        }
+        if link.onViewerFamilyNote == nil {
+            link.onViewerFamilyNote = { [weak self] note, name, viewerID in
+                self?.applyViewerFamilyNote(note, by: name, viewerID: viewerID)
+            }
         }
 
         resetLive()
         camera.start()
+        cameraInterruptionReason = nil
         cameraActive = true
         return true
     }
@@ -647,6 +896,7 @@ final class AnalysisModel: ObservableObject {
 
     private func stopCamera() {
         guard cameraActive else { return }
+        if faceRegistrationAccumulator != nil { finishFaceRegistrationScan(outcome: .interrupted) }
         camera.stop()
         cameraActive = false
         previewFace = nil; lastPreviewFaceHost = -.infinity
@@ -655,6 +905,13 @@ final class AnalysisModel: ObservableObject {
 
     /// 画面の数字・網目・顔の絵・グラフを、今から数え直す
     private func resetLive() {
+        latestAnalysisAt = nil
+        recentEndedChanges = []
+        diffItems = []
+        f0MeasurementAt = nil
+        audioLevelHistory = AudioLevelHistory()
+        speakerCandidateIntervals = []
+        latestFaceMeasurementAt = nil
         frames = 0; faceFrames = 0; procSum = 0; procN = 0; latSum = 0; meshLagSum = 0; meshN = 0
         faceRatio = nil; fps = nil; procMs = nil; latMs = nil
         mesh = nil; meshLagMs = nil
@@ -668,25 +925,48 @@ final class AnalysisModel: ObservableObject {
         head.reset()   // カメラを止めていた間の向きは分からないので、今から数え直す（最初に決まった向きは記録しない）
     }
 
+    private func recordAudioLevel(at: CFTimeInterval, rmsDB: Float) {
+        guard cameraActive, audioInputAvailable else { return }
+        audioLevelHistory.append(at: at, rmsDB: rmsDB)
+    }
+
     /// 設定で「カメラ」を変えた。記録中なら、切り替えたことを記録し、普段を取り直す
     /// （広角と超広角では顔の大きさ・歪みが違い、表情の数値が変わるので、前の普段とは比べない）
     func applyLens() {
         guard cameraActive else { return }   // 止まっているときは、次にカメラを始めるときに使う
         do {
-            let before = lensInUse
+            let requested = CameraLens.selected
+            let target = requested.available ? requested : .wide
+            let before = camera.lens
+            guard target != before else { return }
+            // Never let one registration sample contain results from two cameras.
+            if faceRegistrationAccumulator != nil {
+                finishFaceRegistrationScan(outcome: .interrupted)
+            }
+            previewFace = nil
+            lastPreviewFaceHost = -.infinity
             let used = try camera.switchLens(CameraLens.selected)
             lensInUse = used
-            guard used != before, running else { return }
+            cameraInterruptionReason = nil
+            guard used != before else { return }
+            let captureCutoff = Int((CACurrentMediaTime() * 1000).rounded())
+            minimumCurrentCameraCaptureMs = captureCutoff
+            face.acceptResultsCaptured(from: captureCutoff)
+            guard running else { return }
             var e = EventRecord(tMs: Self.nowMs(), kind: "camera", value: .text(used.label))
             e.camera = used.rawValue
             e.mirrorCorrected = camera.analysisMirrored
             e.orientationVersion = CameraManager.orientationVersion
             logger.write(e)
             head.reset()
-            restartBaseline(keepVoice: true)
+            latestAnalysisAt = nil; latestFaceMeasurementAt = nil
+            faceShape = nil; shapeSmooth = [:]; lastShapeT = -.infinity; mesh = nil
+            faceReadable = false; faceCount = nil; faceCountPending = nil; facesCheck = nil; analyzedRatio = nil
+            recentFace = []; lastBlinkT = -.infinity; squintPending = []
+            // The person-level expression baseline remains fixed across lens changes.
             face.setPreferred(nil)
-            applySaved()   // このカメラの保存した普段があれば、すぐそれで比べる（v1.6.1〜）
-            showMessage("カメラを\(used.label)にしました。" + (comparing == .saved ? "このカメラの保存した普段で比べています" : "普段を取り直しています"))
+            baselineWait = "デフォルト基準線を維持して比較中"
+            showMessage("カメラを\(used.label)にしました。デフォルト顔基準線を維持して比較します")
         } catch {
             status = "カメラを切り替えられませんでした: \(error.localizedDescription)"
         }
@@ -718,27 +998,56 @@ final class AnalysisModel: ObservableObject {
     // MARK: 話者の区別（v1.10〜、記録に書くだけ。画面には出さない）
 
     /// 埋め込みを1つ求めた：登録した人ごとの似ている度合いを記録に書き、声の登録を集めていれば足す
-    private func speakerResult(endMs: Int64, spanS: Double, timing: SpeakerTiming, f0Ratio: Double?, embedding e: [Float]) {
+    private func speakerResult(endMs: Int64, endAt: CFTimeInterval, spanS: Double, timing: SpeakerTiming, f0Ratio: Double?, embedding e: [Float]) {
         guard running, speakerOn else { return }
+        let selID = PersonStore.shared.selectedID
+        let caregiverProfiles = CaregiverStore.shared.voiceSpeakerProfiles()
+        let caregiverIDs = Set(caregiverProfiles.filter { $0.speaker?.model == SpeakerCriteria.model }.map(\.id))
         var scores: [String: Double] = [:]
-        for p in PersonStore.shared.people {
+        for p in PersonStore.shared.people where p.id == selID {
             guard let s = p.speaker, s.model == SpeakerCriteria.model else { continue }
             scores[p.id] = (SpeakerMath.cosine(e, s.embedding) * 1000).rounded() / 1000
         }
+        for caregiver in caregiverProfiles where caregiverIDs.contains(caregiver.id) {
+            guard let speaker = caregiver.speaker, speaker.model == SpeakerCriteria.model else { continue }
+            scores[caregiver.id] = (SpeakerMath.cosine(e, speaker.embedding) * 1000).rounded() / 1000
+        }
         let r1 = { (x: Double) in (x * 10).rounded() / 10 }
         let windowMs = Int((spanS * 1000).rounded())
-        let selID = PersonStore.shared.selectedID
         let selScore = selID.flatMap { scores[$0] }
         let others = scores.filter { $0.key != selID }.map(\.value)
         let selfBy = SpeakerMath.selfBySpeaker(score: selScore)
         let selfRel = SpeakerMath.selfBySpeakerRel(score: selScore, others: others)   // v1.11〜：「本人以外の声」はこちらで
+        var roles: [String: SpeakerRegistrationRole] = [:]
+        if let selID, scores[selID] != nil { roles[selID] = .subject }
+        for caregiverID in caregiverIDs where scores[caregiverID] != nil { roles[caregiverID] = .caregiver }
+        let decision = SpeakerCandidateClassifier.classifyForSubject(scores: scores, roles: roles, subjectID: selID,
+            caregiverIDs: caregiverIDs, windowMs: windowMs,
+            minimumWindowMs: SpeakerCriteria.shortWindowMs, minimumScore: SpeakerCriteria.relMinScore,
+            margin: SpeakerCriteria.relMargin, subjectThreshold: SpeakerCriteria.selfThreshold)
+        let wallEndAt = Double(endMs) / 1000
+        speakerCandidateIntervals.append(SpeakerCandidateInterval(startAt: max(0, endAt - spanS), endAt: endAt,
+            kind: decision.kind, personID: decision.personID, wallStartAt: wallEndAt - spanS, wallEndAt: wallEndAt))
+        if let sessionID = currentRecordingId {
+            link.sendSpeakerCandidate(LiveSpeakerCandidate(
+                id: "\(sessionID):\(endMs):\(windowMs)", sessionID: sessionID,
+                startMs: endMs - Int64(windowMs), endMs: endMs,
+                status: decision.kind == .unknown ? "unknown" : "candidate", kind: decision.kind,
+                candidateID: decision.personID, method: decision.method))
+        }
+        let newest = speakerCandidateIntervals.last?.endAt ?? endAt
+        speakerCandidateIntervals.removeAll { $0.endAt < newest - 120 }
+        if speakerCandidateIntervals.count > 300 { speakerCandidateIntervals.removeFirst(speakerCandidateIntervals.count - 300) }
         speakerOther.add(tMs: endMs, windowMs: windowMs, selfBySpeaker: selfRel)
         speakerLast = selScore.map { ($0, others.max(), windowMs) }
         logger.write(SpeakerRecord(tMs: endMs, windowMs: Int((spanS * 1000).rounded()), scores: scores,
                                    calcMs: r1(timing.calcMs), model: SpeakerCriteria.model,
                                    f0Ratio: f0Ratio.map { ($0 * 100).rounded() / 100 },
                                    fbankMs: r1(timing.fbankMs), predictMs: r1(timing.predictMs), waitMs: r1(timing.waitMs),
-                                   selfBySpeaker: Nullable(selfBy), selfBySpeakerRel: Nullable(selfRel)), notBefore: endMs)
+                                   selfBySpeaker: Nullable(selfBy), selfBySpeakerRel: Nullable(selfRel),
+                                   candidateStatus: decision.kind == .unknown ? "unknown" : "candidate", candidateKind: decision.kind.rawValue,
+                                   candidatePersonId: decision.personID, candidateMethod: decision.method,
+                                   candidateInputSourceId: audio.inputSourceID, acquisitionStatus: audioInputAvailable ? "microphone_input_available" : "input_unavailable"), notBefore: endMs)
         guard let en = speakerEnroll else { return }
         switch en.collect {
         case .voiced:
@@ -831,10 +1140,12 @@ final class AnalysisModel: ObservableObject {
         guard running, speakerOn, let p = PersonStore.shared.people.first(where: { $0.id == id }) else { return false }
         let now = Self.nowMs()
         let retake = p.speaker != nil
-        let collect: SpeakerEnrollCollect = PersonStore.shared.selectedID == id ? .voiceSelf : .voiced
-        var part = SpeakerEnrollPartial(model: SpeakerCriteria.model, sum: [], embeddings: 0, validS: 0, startedMs: now, consentBy: consentBy, consentMs: now)
+        let role: SpeakerRegistrationRole = PersonStore.shared.selectedID == id ? .subject : .caregiver
+        let collect: SpeakerEnrollCollect = role == .subject ? .voiceSelf : .voiced
+        var part = SpeakerEnrollPartial(model: SpeakerCriteria.model, sum: [], embeddings: 0, validS: 0, startedMs: now, consentBy: consentBy, consentMs: now,
+                                        role: role, extractionMethod: SpeakerCriteria.extractionMethod)
         if !retake, let old = p.speakerPartial, old.model == SpeakerCriteria.model, !old.expired(now: now) {
-            part = old; part.consentBy = consentBy; part.consentMs = now   // 続きから（同意はこのとき聞き直したもの）
+            part = old; part.consentBy = consentBy; part.consentMs = now; part.role = role   // 続きから（同意はこのとき聞き直したもの）
         }
         speakerEnroll = (id, part, retake, collect)
         speakerEnrollSavedSec = -1
@@ -860,6 +1171,288 @@ final class AnalysisModel: ObservableObject {
         speakerGate.clear()
         PersonStore.shared.speakerEnrolling = nil
         if speakerEnrollNote?.hasSuffix("黙っている間は数えません") == true { speakerEnrollNote = nil }
+    }
+
+    /// 初期画面から記録者の声を登録する。既存のAudioAnalyzerのtapとSpeakerFeedを共有し、
+    /// 記録中の音声取得や音声メモと同時には起動しない。
+    func startCaregiverVoiceRegistration(_ caregiverID: String, consentBy: String) async {
+        await startCaregiverVoiceCapture(caregiverID, kind: .registration, consentBy: consentBy)
+    }
+
+    /// 登録とは別の発声区間で候補を試す。識別精度の検証結果ではなく、モデルの候補出力を保存する。
+    func startCaregiverVoiceIdentificationTest(_ caregiverID: String) async {
+        await startCaregiverVoiceCapture(caregiverID, kind: .identificationTest, consentBy: nil)
+    }
+
+    func stopCaregiverVoiceCapture(cancelled: Bool = false, failed: Bool = false, reason: String? = nil) {
+        guard let capture = caregiverVoiceCapture else {
+            cancelCaregiverVoicePreparation(reason: reason ?? (cancelled ? "登録準備を中止しました" : "登録準備が中断されました"),
+                                            cancelled: cancelled, failed: failed)
+            return
+        }
+        caregiverVoiceCapture = nil
+        caregiverVoiceFeed?.onEmbedding = nil
+        caregiverVoiceFeed?.onModel = nil
+        caregiverVoiceFeed = nil
+        audio.speaker = nil
+        if audio.isRunning { audio.stop() }
+        audioInputAvailable = false
+        if capture.kind == .registration, let attemptID = capture.attemptID {
+            if let partial = capture.partial, partial.embeddings > 0 {
+                CaregiverStore.shared.setSpeakerPartial(capture.caregiverID, partial)
+            }
+            let outcome: CaregiverVoiceAttemptOutcome = failed ? .failed : (cancelled ? .cancelled : .interrupted)
+            CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: outcome, validS: max(0, capture.validS - capture.startingValidS),
+                failureReason: reason ?? (cancelled ? nil : "登録を完了する前に中断しました"))
+            caregiverVoiceCaptureStatus = CaregiverVoiceCaptureStatus(caregiverID: capture.caregiverID,
+                phase: failed ? .failed : .interrupted, validS: capture.validS,
+                message: reason ?? (cancelled ? "登録を中止しました。途中の取得時間は保存しました" : "登録が中断されました。途中の取得時間は保存しました"))
+        } else if capture.kind == .identificationTest, let testID = capture.testID {
+            saveCaregiverVoiceTest(capture, testID: testID, decision: nil)
+            caregiverVoiceCaptureStatus = CaregiverVoiceCaptureStatus(caregiverID: capture.caregiverID,
+                phase: .testFinished, validS: capture.validS, message: "十分な判定材料が得られず、不明として記録しました",
+                test: CaregiverStore.shared.voiceSpeakerProfiles().first(where: { $0.id == capture.caregiverID })?.voiceTests.last)
+        }
+    }
+
+    private func startCaregiverVoiceCapture(_ caregiverID: String, kind: ActiveCaregiverVoiceCapture.Kind,
+                                            consentBy: String?) async {
+        guard !running, !audio.isRunning, caregiverVoiceCapture == nil, caregiverVoicePreparationToken == nil else {
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0,
+                message: "観察または別の音声取得中は開始できません")
+            return
+        }
+        let preparationToken = UUID()
+        caregiverVoicePreparationToken = preparationToken
+        defer {
+            if caregiverVoicePreparationToken == preparationToken {
+                caregiverVoicePreparationToken = nil
+                if pendingCaregiverVoicePreparation?.token == preparationToken { pendingCaregiverVoicePreparation = nil }
+            }
+        }
+        guard let profile = CaregiverStore.shared.caregivers.first(where: { $0.id == caregiverID }) else {
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0, message: "記録者が見つかりません")
+            return
+        }
+        if kind == .identificationTest, profile.speaker?.model != SpeakerCriteria.model {
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0, message: "先に声を登録してください")
+            return
+        }
+        caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .preparing, validS: 0, message: "マイクと端末内の声解析を準備しています")
+        let attemptID: String?
+        let testID: String?
+        var partial: SpeakerEnrollPartial?
+        let now = Self.nowMs()
+        switch kind {
+        case .registration:
+            guard let consentBy, !consentBy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let createdID = CaregiverStore.shared.beginVoiceAttempt(caregiverID: caregiverID, nowMs: now) else {
+                caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0, message: "同意した人の名前を入力してください")
+                return
+            }
+            attemptID = createdID; testID = nil
+            if let existing = profile.speakerPartial, existing.model == SpeakerCriteria.model, !existing.expired(now: now) {
+                var resumed = existing
+                resumed.consentBy = consentBy.trimmingCharacters(in: .whitespacesAndNewlines)
+                resumed.consentMs = now
+                resumed.role = .caregiver
+                partial = resumed
+            } else {
+                partial = SpeakerEnrollPartial(model: SpeakerCriteria.model, sum: [], embeddings: 0, validS: 0,
+                    startedMs: now, consentBy: consentBy.trimmingCharacters(in: .whitespacesAndNewlines), consentMs: now,
+                    role: .caregiver, extractionMethod: SpeakerCriteria.extractionMethod)
+            }
+        case .identificationTest:
+            attemptID = nil; testID = UUID().uuidString.lowercased()
+        }
+        pendingCaregiverVoicePreparation = PendingCaregiverVoicePreparation(token: preparationToken,
+            caregiverID: caregiverID, kind: kind, attemptID: attemptID, testID: testID)
+        guard SpeakerEmbedder.bundledURL() != nil, let feed = SpeakerFeed() else {
+            if let attemptID { CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: .failed, validS: 0, failureReason: "声の解析モデルを利用できません") }
+            if let testID { saveCaregiverVoiceTestFailure(caregiverID: caregiverID, testID: testID, reason: "声の解析モデルを利用できません") }
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0, message: "端末内の声解析モデルを利用できません")
+            return
+        }
+        guard await AVAudioApplication.requestRecordPermission() else {
+            if let attemptID { CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: .failed, validS: 0, failureReason: "マイクの許可がありません") }
+            if let testID { saveCaregiverVoiceTestFailure(caregiverID: caregiverID, testID: testID, reason: "マイクの許可がありません") }
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0, message: "マイクの許可がありません")
+            return
+        }
+        guard caregiverVoicePreparationToken == preparationToken else {
+            return
+        }
+        let token = preparationToken
+        caregiverVoiceCapture = ActiveCaregiverVoiceCapture(token: token, caregiverID: caregiverID, kind: kind,
+            startedAtMs: Self.nowMs(), startingValidS: partial?.validS ?? 0,
+            attemptID: attemptID, testID: testID, partial: partial)
+        pendingCaregiverVoicePreparation = nil
+        feed.onEmbedding = { [weak self] _, _, spanS, _, _, embedding in
+            Task { @MainActor in self?.handleCaregiverVoiceEmbedding(token: token, spanS: spanS, embedding: embedding) }
+        }
+        feed.onModel = { [weak self] _, units, _, _ in
+            Task { @MainActor in
+                if units == "failed" { self?.caregiverVoiceModelFailed(token: token) }
+                else { self?.caregiverVoiceModelReady(token: token) }
+            }
+        }
+        caregiverVoiceFeed = feed
+        audio.speaker = feed
+        do {
+            try audio.start()
+            audioInputAvailable = true
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .preparing, validS: 0,
+                message: "マイク入力中・端末内の声解析モデルを準備しています")
+        } catch {
+            audio.speaker = nil; caregiverVoiceFeed = nil; caregiverVoiceCapture = nil
+            if let attemptID { CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: .failed, validS: 0, failureReason: error.localizedDescription) }
+            if let testID { saveCaregiverVoiceTestFailure(caregiverID: caregiverID, testID: testID, reason: error.localizedDescription) }
+            caregiverVoiceCaptureStatus = .init(caregiverID: caregiverID, phase: .failed, validS: 0,
+                message: "マイクを開始できませんでした：\(error.localizedDescription)")
+        }
+    }
+
+    private func caregiverVoiceModelFailed(token: UUID) {
+        guard caregiverVoiceCapture?.token == token else { return }
+        stopCaregiverVoiceCapture(failed: true, reason: "端末内の声解析モデルを読み込めませんでした")
+    }
+
+    private func cancelCaregiverVoicePreparation(reason: String, cancelled: Bool = false, failed: Bool = false) {
+        guard let pending = pendingCaregiverVoicePreparation else {
+            caregiverVoicePreparationToken = nil
+            return
+        }
+        pendingCaregiverVoicePreparation = nil
+        caregiverVoicePreparationToken = nil
+        if let attemptID = pending.attemptID {
+            let outcome: CaregiverVoiceAttemptOutcome = failed ? .failed : (cancelled ? .cancelled : .interrupted)
+            CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: outcome, validS: 0, failureReason: reason)
+        }
+        if let testID = pending.testID { saveCaregiverVoiceTestFailure(caregiverID: pending.caregiverID, testID: testID, reason: reason) }
+        caregiverVoiceCaptureStatus = .init(caregiverID: pending.caregiverID,
+            phase: failed ? .failed : .interrupted, validS: 0, message: reason)
+    }
+
+    private func caregiverVoiceModelReady(token: UUID) {
+        guard let capture = caregiverVoiceCapture, capture.token == token else { return }
+        caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID,
+            phase: capture.kind == .registration ? .registering : .testing,
+            validS: capture.partial?.validS ?? capture.validS,
+            message: capture.kind == .registration ? "声を集めています。話し続けてください" : "登録とは別のサンプルを取得しています")
+    }
+
+    private func handleCaregiverVoiceEmbedding(token: UUID, spanS: Double, embedding: [Float]) {
+        guard var capture = caregiverVoiceCapture, capture.token == token else { return }
+        guard spanS.isFinite, spanS > 0 else { return }
+        switch capture.kind {
+        case .registration:
+            guard var partial = capture.partial else { return }
+            _ = SpeakerMath.addWithProgress(&partial, embedding: embedding, spanS: min(spanS, SpeakerCriteria.hopS))
+            capture.partial = partial
+            capture.validS = partial.validS
+            let second = Int(partial.validS)
+            if second != capture.lastSavedSecond {
+                capture.lastSavedSecond = second
+                if let attemptID = capture.attemptID {
+                    CaregiverStore.shared.updateVoiceAttempt(attemptID, validS: max(0, partial.validS - capture.startingValidS))
+                }
+                CaregiverStore.shared.setSpeakerPartial(capture.caregiverID, partial)
+            }
+            caregiverVoiceCapture = capture
+            caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID, phase: .registering,
+                validS: partial.validS, message: "声を集めています（\(Int(partial.validS.rounded(.down)))/\(Int(SpeakerCriteria.enrollTargetS))秒）。本人が話し続けてください")
+            if partial.validS >= SpeakerCriteria.enrollTargetS, let attemptID = capture.attemptID {
+                let enrollment = SpeakerMath.finish(partial, now: Self.nowMs())
+                CaregiverStore.shared.setSpeaker(capture.caregiverID, enrollment)
+                CaregiverStore.shared.setSpeakerPartial(capture.caregiverID, nil)
+                CaregiverStore.shared.finishVoiceAttempt(attemptID, outcome: .succeeded,
+                    validS: max(0, partial.validS - capture.startingValidS))
+                finishCaregiverVoiceCapture(token: token)
+                if let error = CaregiverStore.shared.persistenceError {
+                    caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID, phase: .failed,
+                        validS: partial.validS, message: "登録データを保存できませんでした：\(error)。保存を再試行してください")
+                } else {
+                    caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID, phase: .succeeded,
+                        validS: partial.validS, message: "声の特徴を端末内に登録しました。本人確認や認証には使いません")
+                }
+            }
+        case .identificationTest:
+            capture.validS = spanS
+            caregiverVoiceCapture = capture
+            caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID, phase: .testing,
+                validS: capture.validS, message: "登録とは別の発声サンプルを照合しています")
+            let windowMs = Int((spanS * 1000).rounded())
+            let selectedID = PersonStore.shared.selectedID
+            let caregiverProfiles = CaregiverStore.shared.voiceSpeakerProfiles()
+            let caregiverIDs = Set(caregiverProfiles.filter { $0.speaker?.model == SpeakerCriteria.model }.map(\.id))
+            let eligibleIDs = SpeakerCandidateClassifier.eligibleProfileIDs(subjectID: selectedID, caregiverIDs: caregiverIDs)
+            var scores: [String: Double] = [:]
+            var roles: [String: SpeakerRegistrationRole] = [:]
+            for caregiver in caregiverProfiles where eligibleIDs.contains(caregiver.id) {
+                if let speaker = caregiver.speaker, speaker.model == SpeakerCriteria.model {
+                    scores[caregiver.id] = SpeakerMath.cosine(embedding, speaker.embedding)
+                    roles[caregiver.id] = .caregiver
+                }
+            }
+            if let selectedID, let person = PersonStore.shared.people.first(where: { $0.id == selectedID }),
+               let speaker = person.speaker, speaker.model == SpeakerCriteria.model {
+                scores[selectedID] = SpeakerMath.cosine(embedding, speaker.embedding)
+                roles[selectedID] = .subject
+            }
+            let decision = SpeakerCandidateClassifier.classifyForSubject(scores: scores, roles: roles, subjectID: selectedID,
+                caregiverIDs: caregiverIDs,
+                windowMs: windowMs, minimumWindowMs: SpeakerCriteria.shortWindowMs,
+                minimumScore: SpeakerCriteria.relMinScore, margin: SpeakerCriteria.relMargin,
+                subjectThreshold: SpeakerCriteria.selfThreshold)
+            guard windowMs >= SpeakerCriteria.shortWindowMs, let testID = capture.testID else { return }
+            saveCaregiverVoiceTest(capture, testID: testID, decision: decision,
+                                   similarityScore: scores[capture.caregiverID])
+            finishCaregiverVoiceCapture(token: token)
+            let outcome: String
+            if decision.kind == .unknown { outcome = "不明（判定保留）" }
+            else if decision.personID == capture.caregiverID && decision.kind == .caregiverCandidate { outcome = "対象記録者の候補と一致" }
+            else if decision.kind == .subjectCandidate { outcome = "観察対象者の声候補" }
+            else { outcome = "別の記録者候補" }
+            let saveMessage = CaregiverStore.shared.persistenceError.map { "結果を保存できませんでした：\($0)" }
+                ?? "結果：\(outcome)。識別精度は未検証です"
+            caregiverVoiceCaptureStatus = .init(caregiverID: capture.caregiverID, phase: .testFinished,
+                validS: capture.validS, message: saveMessage,
+                test: CaregiverStore.shared.voiceSpeakerProfiles().first(where: { $0.id == capture.caregiverID })?.voiceTests.last)
+        }
+    }
+
+    private func saveCaregiverVoiceTest(_ capture: ActiveCaregiverVoiceCapture, testID: String,
+                                        decision: SpeakerCandidateDecision?, similarityScore: Double? = nil) {
+        let candidate = decision?.personID
+        let outcome: CaregiverVoiceTestOutcome
+        if decision?.kind == .unknown { outcome = .undecided }
+        else if candidate == capture.caregiverID && decision?.kind == .caregiverCandidate { outcome = .match }
+        else if candidate != nil { outcome = .differentCandidate }
+        else { outcome = .undecided }
+        CaregiverStore.shared.appendVoiceTest(.init(id: testID, caregiverID: capture.caregiverID,
+            testedAtMs: Self.nowMs(), validS: capture.validS, candidateID: candidate,
+            candidateKind: decision?.kind ?? .unknown, outcome: outcome, model: SpeakerCriteria.model,
+            method: decision?.method ?? SpeakerCandidateDecision.methodVersion,
+            similarityScore: similarityScore, failureReason: nil,
+            inputSampleRateHz: audio.sessionSummary.inputSampleRateHz,
+            inputChannelCount: audio.sessionSummary.inputChannelCount))
+    }
+
+    private func saveCaregiverVoiceTestFailure(caregiverID: String, testID: String, reason: String) {
+        _ = reason // The outcome remains explicitly undecided; no failure is represented as a candidate.
+        CaregiverStore.shared.appendVoiceTest(.init(id: testID, caregiverID: caregiverID, testedAtMs: Self.nowMs(),
+            validS: 0, candidateID: nil, candidateKind: .unknown, outcome: .undecided,
+            model: SpeakerCriteria.model, method: SpeakerCandidateDecision.methodVersion, similarityScore: nil,
+            failureReason: reason))
+    }
+
+    private func finishCaregiverVoiceCapture(token: UUID) {
+        guard caregiverVoiceCapture?.token == token else { return }
+        caregiverVoiceCapture = nil
+        caregiverVoiceFeed?.onEmbedding = nil; caregiverVoiceFeed?.onModel = nil
+        caregiverVoiceFeed = nil; audio.speaker = nil
+        if audio.isRunning { audio.stop() }
+        audioInputAvailable = false
     }
 
     /// 声の普段だけを、その場で初めから集め直す（v1.9.2〜）。表情の普段はそのまま。記録には baseline_restart（part: "voice"）
@@ -907,45 +1500,122 @@ final class AnalysisModel: ObservableObject {
         guard running else { return }
         scene = scene == s ? nil : s
         let t = Self.nowMs(), v = scene?.rawValue ?? "なし"
-        logger.write(EventRecord(tMs: t, kind: "scene", value: .text(v)))
-        // 記録したことを見て分かるように（v1.16〜。家族の印と同じ）
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        showMessage("場面を記録しました：\(v)（\(f.string(from: Date(timeIntervalSince1970: Double(t) / 1000)))）")
-        graph.addEvent(t: Double(t) / 1000, label: "場面：\(v)", isMark: false)
-        link.send(LiveEvent(tMs: t, kind: "scene", value: v))
+        sceneSaveMessage = ManualSaveMessage(text: "保存中：場面：\(v)", isFailure: false, eventKind: "scene")
+        submitManualEvent(EventRecord(tMs: t, kind: "scene", value: .text(v)),
+                          label: "場面：\(v)", outgoing: LiveEvent(tMs: t, kind: "scene", value: v))
     }
 
+    func clearScene() { if let scene { tapScene(scene) } }
+
     /// 見る側で押された印・場面。撮る側で押したのと同じく記録し、だれが押したかも書く
-    private func applyViewerEvent(_ e: LiveEvent, by name: String, clockCorrected: Bool) {
-        guard running else { return }
+    private func applyViewerEvent(_ e: LiveEvent, by name: String, clockCorrected: Bool, viewerID: String?) {
+        func reject(_ reason: String) {
+            guard let operationID = e.operationID else { return }
+            link.sendReceipt(LiveEventReceipt(operationID: operationID, status: "failed", tMs: e.tMs,
+                kind: e.kind, value: e.value, reason: reason), toViewerID: viewerID)
+        }
+        guard running else { reject("撮る側で観察中の記録がありません"); return }
+        guard e.sessionID == nil || e.sessionID == currentRecordingId else {
+            reject("対象の記録が終了または切り替わりました")
+            return
+        }
         var r: EventRecord
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        let time = f.string(from: Date(timeIntervalSince1970: Double(e.tMs) / 1000))
         switch e.kind {
         case "mark":
-            guard let m = Mark(rawValue: e.value) else { return }
+            guard let m = Mark(rawValue: e.value) else { reject("家族の印を読み取れませんでした"); return }
             r = EventRecord(tMs: e.tMs, kind: "mark", value: .text(m.rawValue))
-            showMessage("\(name)が家族の印を付けました：\(m.rawValue)（\(time)）")
-            rememberMark(tMs: e.tMs, value: m.rawValue)
         case "mark_detail":   // 見る側で「詳しく（任意）」を選んだ（v1.13〜。t_ms はその印の時刻）
-            setMarkDetail(tMs: e.tMs, detail: e.value.isEmpty ? nil : e.value, by: name)
+            setMarkDetail(tMs: e.tMs, detail: e.value.isEmpty ? nil : e.value, by: name,
+                          remoteOperationID: e.operationID, remoteViewerID: viewerID)
             return
         case "scene":
             let s = CareScene(rawValue: e.value)
-            guard s != nil || e.value == "なし" else { return }
+            guard s != nil || e.value == "なし" else { reject("場面を読み取れませんでした"); return }
             scene = s
             r = EventRecord(tMs: e.tMs, kind: "scene", value: .text(s?.rawValue ?? "なし"))
-            showMessage("\(name)が場面を選びました：\(s?.rawValue ?? "なし")（\(time)）")
-        default: return
+        default: reject("未対応の記録操作です"); return
         }
         r.source = "viewer"; r.by = name; r.clockCorrected = clockCorrected
-        if e.kind == "mark" { logger.writeMark(r) } else { logger.write(r) }
-        graph.addEvent(t: Double(e.tMs) / 1000, label: e.kind == "mark" ? "家族の印：\(e.value)" : "場面：\(e.value)", isMark: e.kind == "mark")
         var out = e
         out.by = name
-        link.send(out)
+        r.operationID = e.operationID
+        submitManualEvent(r, label: "\(name)が\(e.kind == "mark" ? "家族の印" : "場面")を記録：\(e.value)",
+                          outgoing: out, remoteViewerID: viewerID, stableOperationID: e.operationID)
+    }
+
+    private func applyViewerFamilyNote(_ note: LiveFamilyNoteSubmission, by name: String, viewerID: String?) {
+        func reject(_ reason: String) {
+            link.sendReceipt(LiveEventReceipt(operationID: note.operationID, status: "failed",
+                tMs: note.capturedAtMs, kind: "family_note", value: "", reason: reason), toViewerID: viewerID)
+        }
+        let body = note.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard note.protocolVersion == LiveFamilyNoteSubmission.currentProtocolVersion else { reject("記録プロトコルの版が対応していません"); return }
+        guard note.operationID.count <= 100, UUID(uuidString: note.operationID) != nil else { reject("操作IDを確認できません"); return }
+        guard !body.isEmpty, body.count <= 20_000 else { reject("記録本文が空か、長すぎます"); return }
+        guard ["text", "microphone_voice_note"].contains(note.inputMethod) else { reject("入力方法を確認できません"); return }
+        guard running, let target = logger.activeRecordingTarget() else { reject("iPhoneで観察中の保存先がありません"); return }
+        guard currentRecordingId == note.sessionID, target.recordingId == note.sessionID else {
+            reject("対象の観察セッションは終了または切り替わりました"); return
+        }
+        guard target.personId == note.subjectID,
+              PersonStore.shared.selectedID == note.subjectID else {
+            reject("対象者が現在の観察対象と一致しません")
+            return
+        }
+        guard (note.inputMethod == "microphone_voice_note") == (note.voiceTranscription != nil) else {
+            reject("音声記録の認識情報が不足しています"); return
+        }
+
+        let operationID = note.operationID.lowercased()
+        let recordID = "family:viewer:\(operationID)"
+        let nowMs = Self.nowMs()
+        var record = FamilyRecord(id: recordID, recordKind: "family_note", occurredAtMs: note.capturedAtMs,
+            enteredAtMs: nowMs, category: "observation", prompt: body, enteredBy: name,
+            inputSource: note.inputMethod == "text" ? "viewer_text_note" : "viewer_microphone_voice_note",
+            eventAtMs: note.capturedAtMs,
+            observationReference: FamilyObservationReference(recordingId: target.recordingId,
+                personId: target.personId, eventId: recordID,
+                rangeStartMs: max(target.startedMs, note.capturedAtMs - 30_000), rangeEndMs: note.capturedAtMs,
+                acquisitionStatus: "Viewerから同一観察セッション中に送信された家族記録",
+                analysisMethod: "FamilyRecord sidecar; protocol v\(note.protocolVersion)"))
+        if let voice = note.voiceTranscription {
+            record.voiceTranscription = FamilyVoiceTranscription(sessions: voice.sessions,
+                savedText: body, declaredInputter: name)
+        }
+        familyNoteSaveQueue.async { [weak self] in
+            let result: Result<FamilyRecord, Error> = Result {
+                let existing = try FamilyRecordFile.load(for: target.url).first(where: { $0.id == recordID })
+                if let existing {
+                    guard existing.observationReference?.recordingId == target.recordingId,
+                          existing.observationReference?.personId == note.subjectID else {
+                        throw NSError(domain: "AbilityCam.FamilyRecord", code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "操作IDが別の対象者または観察記録です"])
+                    }
+                    return existing // stable operation ID: retry is idempotent
+                }
+                try FamilyRecordFile.save(record, for: target.url)
+                guard let saved = try FamilyRecordFile.load(for: target.url).first(where: { $0.id == recordID }),
+                      saved.observationReference?.recordingId == target.recordingId,
+                      saved.observationReference?.personId == note.subjectID else {
+                    throw NSError(domain: "AbilityCam.FamilyRecord", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "保存後の記録を確認できませんでした"])
+                }
+                return saved
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let saved):
+                    self.familyRecordWasSaved(saved)
+                    self.link.sendReceipt(LiveEventReceipt(operationID: note.operationID, status: "saved",
+                        tMs: note.capturedAtMs, kind: "family_note", value: "", reason: nil), toViewerID: viewerID)
+                case .failure(let error):
+                    self.link.sendReceipt(LiveEventReceipt(operationID: note.operationID, status: "failed",
+                        tMs: note.capturedAtMs, kind: "family_note", value: "",
+                        reason: "記録ファイルへ保存できませんでした：\(error.localizedDescription)"), toViewerID: viewerID)
+                }
+            }
+        }
     }
 
     private func showMessage(_ msg: String) {
@@ -958,25 +1628,141 @@ final class AnalysisModel: ObservableObject {
 
     func tapMark(_ m: Mark) {
         guard running else { return }
-        let now = Date()
-        let tMs = Int64(now.timeIntervalSince1970 * 1000)
-        logger.writeMark(EventRecord(tMs: tMs, kind: "mark", value: .text(m.rawValue)))   // ワンタップでこれだけ記録に残る
-        rememberMark(tMs: tMs, value: m.rawValue)
-        graph.addEvent(t: now.timeIntervalSince1970, label: "家族の印：\(m.rawValue)", isMark: true)
-        link.send(LiveEvent(tMs: tMs, kind: "mark", value: m.rawValue))
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        showMessage("家族の印を記録しました：\(m.rawValue)（\(f.string(from: now))）")
-        // 快・不快なら、その下に「詳しく（任意）」を数秒出す（v1.13〜。押さなければ消える。分からないには出さない）
-        let options = (PersonStore.shared.selected?.markOptions ?? .initial).options(for: m)
-        if !options.isEmpty {
-            markDetailPrompt = (tMs, m, options)
-            Task {
-                try? await Task.sleep(for: .seconds(Self.markDetailSeconds))
-                if markDetailPrompt?.tMs == tMs { markDetailPrompt = nil }
+        let tMs = Self.nowMs()
+        submitManualEvent(EventRecord(tMs: tMs, kind: "mark", value: .text(m.rawValue)),
+                          label: "家族の印：\(m.rawValue)", outgoing: LiveEvent(tMs: tMs, kind: "mark", value: m.rawValue))
+    }
+
+    private func submitManualEvent(_ event: EventRecord, label: String, outgoing: LiveEvent?,
+                                  remoteViewerID: String? = nil, stableOperationID: String? = nil) {
+        guard let target = logger.activeRecordingTarget() else {
+            manualSaveMessage = ManualSaveMessage(text: "保存できませんでした：記録ファイルが見つかりません", isFailure: true, eventKind: event.kind)
+            if let operationID = stableOperationID, remoteViewerID != nil {
+                let valueText: String
+                switch event.value {
+                case .text(let value): valueText = value
+                case .list(let values): valueText = values.joined(separator: "、")
+                case nil: valueText = ""
+                }
+                link.sendReceipt(LiveEventReceipt(operationID: operationID, status: "failed",
+                    tMs: event.tMs, kind: event.kind, value: valueText,
+                    reason: "記録ファイルが見つかりません"), toViewerID: remoteViewerID)
             }
-        } else {
-            markDetailPrompt = nil
+            if event.kind == "scene" {
+                sceneSaveMessage = ManualSaveMessage(text: "保存できませんでした：記録ファイルが見つかりません", isFailure: true, eventKind: "scene")
+            }
+            return
+        }
+        let operationID = stableOperationID ?? UUID().uuidString.lowercased()
+        var savedEvent = event
+        savedEvent.operationID = operationID
+        let action = PendingManualSave(operationID: operationID, event: savedEvent, successText: label,
+                                       outgoing: outgoing, sourceURL: target.url, recordingId: target.recordingId,
+                                       remoteViewerID: remoteViewerID)
+        pendingManualSaves[action.operationID] = action
+        persistManualEvent(action)
+    }
+
+    func retryManualSave() {
+        guard let id = failedManualSaveIDs.first, let action = pendingManualSaves[id] else { return }
+        persistManualEvent(action)
+    }
+
+    private func persistManualEvent(_ action: PendingManualSave) {
+        manualSaveMessage = ManualSaveMessage(text: "保存中：\(action.successText)", isFailure: false, eventKind: action.event.kind)
+        let valueText: String
+        switch action.event.value { case .text(let text): valueText = text; case .list(let values): valueText = values.joined(separator: "、"); case nil: valueText = "" }
+        logger.writeManual(action.event, operationID: action.operationID, sourceURL: action.sourceURL) { [weak self] saved, reason in
+            Task { @MainActor in
+                guard let self, let pending = self.pendingManualSaves[action.operationID] else { return }
+                guard saved else {
+                    if action.remoteViewerID != nil {
+                        self.link.sendReceipt(LiveEventReceipt(operationID: action.operationID, status: "failed",
+                            tMs: action.event.tMs, kind: action.event.kind, value: valueText,
+                            reason: reason ?? "保存結果を確認できませんでした"), toViewerID: action.remoteViewerID)
+                    }
+                    if !self.failedManualSaveIDs.contains(action.operationID) { self.failedManualSaveIDs.append(action.operationID) }
+                    self.manualSaveErrors[action.operationID] = reason ?? "理由不明"
+                    self.manualSaveMessage = ManualSaveMessage(
+                        text: "保存できませんでした：\(reason ?? "理由不明")。記録は保持しています。", isFailure: true, eventKind: action.event.kind)
+                    if action.event.kind == "scene" {
+                        self.sceneSaveMessage = ManualSaveMessage(text: "保存できませんでした：\(reason ?? "理由不明")", isFailure: true, eventKind: "scene")
+                    }
+                    return
+                }
+                self.pendingManualSaves.removeValue(forKey: action.operationID)
+                self.failedManualSaveIDs.removeAll { $0 == action.operationID }
+                self.manualSaveErrors.removeValue(forKey: action.operationID)
+                if action.remoteViewerID != nil {
+                    self.link.sendReceipt(LiveEventReceipt(operationID: action.operationID, status: "saved",
+                        tMs: action.event.tMs, kind: action.event.kind, value: valueText, reason: nil), toViewerID: action.remoteViewerID)
+                }
+                let event = pending.event
+                let belongsToActiveCapture = self.running && pending.recordingId == self.currentRecordingId
+                let value: String
+                switch event.value { case .text(let text): value = text; case .list(let values): value = values.joined(separator: "、"); case nil: value = "" }
+                if belongsToActiveCapture && event.kind == "mark" {
+                    self.savedMarkCount += 1
+                    self.rememberMark(tMs: event.tMs, value: value)
+                    if let mark = Mark(rawValue: value) {
+                        let options = (PersonStore.shared.selected?.markOptions ?? .initial).options(for: mark)
+                        if !options.isEmpty {
+                            self.markDetailPrompt = (event.tMs, mark, options)
+                            Task {
+                                try? await Task.sleep(for: .seconds(Self.markDetailSeconds))
+                                if self.markDetailPrompt?.tMs == event.tMs { self.markDetailPrompt = nil }
+                            }
+                        } else { self.markDetailPrompt = nil }
+                    }
+                } else if belongsToActiveCapture && event.kind == "scene", value != "なし" {
+                    self.savedSceneCount += 1
+                }
+                if belongsToActiveCapture {
+                    let isMark = event.kind == "mark"
+                    self.graph.addEvent(t: Double(event.tMs) / 1000,
+                                        label: isMark ? "家族の印：\(value)" : "場面：\(value)", isMark: isMark)
+                }
+                // Echo only after durable save confirmation, including a save that
+                // completed just after the capture ended. The viewer de-duplicates by IDs.
+                if pending.remoteViewerID != nil, let outgoing = pending.outgoing { self.link.send(outgoing) }
+                if var review = self.sessionReview, review.recordingId == pending.recordingId {
+                    review.pendingManualWrites = max(0, review.pendingManualWrites - 1)
+                    self.sessionReview = review
+                }
+                let captureHasEnded = !self.running || pending.recordingId != self.currentRecordingId
+                if captureHasEnded, let refreshed = SessionStore.summarize(file: pending.sourceURL.lastPathComponent) {
+                    do {
+                        try SessionStore.append(refreshed)
+                        if var review = self.sessionReview, review.recordingId == pending.recordingId {
+                            review.summary = refreshed
+                            review.summarySaved = true
+                            review.summarySaveError = nil
+                            self.sessionReview = review
+                        }
+                        self.sessions = SessionStore.load()
+                    } catch {
+                        if var review = self.sessionReview, review.recordingId == pending.recordingId {
+                            review.summarySaved = false
+                            review.summarySaveError = error.localizedDescription
+                            self.sessionReview = review
+                        }
+                    }
+                }
+                let time = Self.clockText(event.tMs)
+                let result = "保存しました：\(pending.successText)（\(time)）"
+                if event.kind == "scene" {
+                    let sceneName = pending.successText.replacingOccurrences(of: "場面：", with: "")
+                    self.sceneSaveMessage = ManualSaveMessage(text: "保存しました：\(sceneName)・\(time)", isFailure: false, eventKind: "scene")
+                }
+                if let nextID = self.failedManualSaveIDs.first {
+                    self.manualSaveMessage = ManualSaveMessage(
+                        text: "保存できませんでした：\(self.manualSaveErrors[nextID] ?? "理由不明")。再試行できます。", isFailure: true,
+                        eventKind: self.pendingManualSaves[nextID]?.event.kind)
+                } else {
+                    self.manualSaveMessage = ManualSaveMessage(text: result, isFailure: false)
+                }
+                self.markMessage = result
+            }
         }
     }
 
@@ -997,13 +1783,25 @@ final class AnalysisModel: ObservableObject {
     }
 
     /// 記録中のファイルの印に詳しい中身を書く（撮る側・見る側で選んだとき）。見る側にも知らせる
-    private func setMarkDetail(tMs: Int64, detail: String?, by name: String?) {
+    private func setMarkDetail(tMs: Int64, detail: String?, by name: String?,
+                               remoteOperationID: String? = nil, remoteViewerID: String? = nil) {
         guard running else { return }
         let now = Self.nowMs()
-        logger.amendMark(tMs: tMs, detail: detail, detailAt: now) { [weak self] ok in
+        logger.amendMark(tMs: tMs, detail: detail, detailAt: now, enteredAtMs: name == nil ? tMs : nil) { [weak self] ok in
             Task { @MainActor in
                 guard let self else { return }
-                if !ok { self.showMessage("家族の印の詳しい中身を書けませんでした"); return }
+                if !ok {
+                    self.showMessage("家族の印の詳しい中身を書けませんでした")
+                    if let operationID = remoteOperationID {
+                        self.link.sendReceipt(LiveEventReceipt(operationID: operationID, status: "failed", tMs: tMs,
+                            kind: "mark_detail", value: detail ?? "", reason: "家族記録ファイルへ保存できませんでした"), toViewerID: remoteViewerID)
+                    }
+                    return
+                }
+                if let operationID = remoteOperationID {
+                    self.link.sendReceipt(LiveEventReceipt(operationID: operationID, status: "saved", tMs: tMs,
+                        kind: "mark_detail", value: detail ?? "", reason: nil), toViewerID: remoteViewerID)
+                }
                 if let c = self.markCombos[tMs] {
                     self.pastMarks.setDetail(combo: c.combo, value: c.value, detail: detail)
                     self.markCombos[tMs]?.detail = detail
@@ -1033,6 +1831,7 @@ final class AnalysisModel: ObservableObject {
         link.baseline = nil   // 見る側の「いつもの範囲」も消す（記録し終えたら、また送る）
         meterZ = [:]; diffMetrics = [:]; baselineStats = nil
         comparing = nil; savedFromMs = nil; askResave = false
+        savedBaselineCamera = nil; savedBaselineUsesOtherCamera = false; activeSavedFaceBaseline = nil
         missingInSaved = []; flatMetrics = []; geoWaitingToday = false
         boxStats = (Welford(), Welford(), Welford())
         poseStats = [:]; asymStats = [:]; rangeStats = [:]; missingFilled = false; poseYaw = []; baseVals = [:]
@@ -1113,7 +1912,9 @@ final class AnalysisModel: ObservableObject {
         guard let f = usedFace else { return }
         var merged = f.metrics.filter { Metric(rawValue: $0.key)?.isFace ?? false }
         for (k, v) in usedVoice ?? [:] { merged[k] = v }
-        let b = Self.engineBaseline(merged, floors: calibFloors(merged))
+        let b = Self.engineBaseline(merged, floors: calibFloors(merged,
+            cameraForBaseline: savedBaselineCamera,
+            allowCalibration: !savedBaselineUsesOtherCamera))
         baselineStats = b
         // 普段の間ほとんど動いていない表情の数値（v1.15〜。値の幅を書いた普段だけ）
         flatMetrics = Set(merged.compactMap { k, st in
@@ -1130,28 +1931,66 @@ final class AnalysisModel: ObservableObject {
         baselineClosedS + (baselineClosed.seg.map { $0.end - $0.start } ?? 0)
     }
 
-    /// 選んだ人に今のカメラの保存した普段があれば、source: "saved" の baseline 行（compared: true）を書き、
-    /// その普段ですぐ比べ始める（v1.3〜。v1.6.1〜はカメラごと。開いたとき・カメラを変えたとき）。今日の普段はうしろで黙って記録し、compared: false で書く。
-    /// 今のカメラの普段が無い（ほかのカメラの普段だけある）ときは書かず、理由を event（kind: "saved_baseline_skipped"）に残す（今日の普段を画面に出して取る）。
+    /// 選んだ人の同カメラ基準、または座標・向きの版が一致する別カメラ基準を source: "saved" として使う。
+    /// 版情報のない旧基準は同じカメラだけで使う。別カメラ基準で比較中も現在のカメラの基準を別に蓄積する。
+    /// 互換性のある基準が無ければ理由を event（kind: "saved_baseline_skipped"）に残す。
     /// 声の普段はカメラに関係なく、あればすぐ使う
     private func applySaved() {
         guard let p = PersonStore.shared.selected else { return }
-        let lens = (lensInUse ?? camera.lens).rawValue
         let now = Self.nowMs()
-        if let sv = p.saved(for: lens) {
-            applySavedFace(sv, now: now)
-        } else if p.hasSaved {
-            var e = EventRecord(tMs: now, kind: "saved_baseline_skipped",
-                                value: .text("このカメラの保存した普段が無いため、保存した普段の行を書きませんでした"))
-            e.camera = lens
-            e.savedCamera = p.savedByCamera.keys.sorted().joined(separator: ",")
-            logger.write(e)
+        defaultBaselineID = nil
+        savedBaselineCamera = nil
+        savedBaselineUsesOtherCamera = false
+        activeSavedFaceBaseline = nil
+        if let baseline = p.defaultFaceBaseline {
+            guard baseline.isCompatible else {
+                baselineReady = true; baselineWait = "デフォルト基準線の座標・向き版または特徴量が非互換です。設定から再登録してください"
+                logDefaultBaselineUnavailable(id: baseline.id, reason: baseline.coordinateVersion != FaceDirection.version || baseline.orientationVersion != CameraManager.orientationVersion ? "version_incompatible" : "features_invalid")
+                if comparingVoice == nil, let v = p.voice { applySavedVoice(v, now: now) }
+                return
+            }
+            applyDefaultFace(baseline, now: now)
+            if comparingVoice == nil, let v = p.voice { applySavedVoice(v, now: now) }
+            publishBaseline(tMs: now)
+            return
         }
-        if comparingVoice == nil, let v = p.voice { applySavedVoice(v, now: now) }   // カメラを変えたときは、続けている声の普段のまま
-        publishBaseline(tMs: now)
+        baselineReady = true
+        baselineWait = "デフォルト顔基準線がありません。初期設定で明示的に登録してください"
+        logDefaultBaselineUnavailable(id: nil, reason: "missing")
+        if comparingVoice == nil, let v = p.voice { applySavedVoice(v, now: now) }
     }
 
-    private func applySavedFace(_ sv: SavedBaseline, now: Int64) {
+    private func logDefaultBaselineUnavailable(id: String?, reason: String) {
+        var e = EventRecord(tMs: Self.nowMs(), kind: "default_baseline_unavailable", value: .text(reason))
+        e.personId = PersonStore.shared.selectedID; e.baselineID = id
+        e.camera = (lensInUse ?? camera.lens).rawValue
+        logger.write(e)
+    }
+
+    private func applyDefaultFace(_ baseline: DefaultFaceBaseline, now: Int64) {
+        let metrics = baseline.features.filter { Metric(rawValue: $0.key).map { $0.isFace && !$0.isGeometry } ?? false }
+        var loaded = EventRecord(tMs: now, kind: "default_baseline_loaded", value: .text("profile.default_face_baseline"))
+        loaded.personId = PersonStore.shared.selectedID; loaded.baselineID = baseline.id
+        loaded.baseline = "profile.default_face_baseline"; loaded.camera = (lensInUse ?? camera.lens).rawValue
+        logger.write(loaded)
+        var row = BaselineRecord(tMs: now, startedMs: nil, wallS: nil, validS: nil,
+            yawLimitDeg: Self.baselineYawLimit, warmupS: Self.baselineWarmup,
+            minN: Self.minSamples, targetS: 30, blinkMasked: true, metrics: metrics)
+        row.source = "default_face"; row.compared = true; row.part = BaselinePart.face.rawValue
+        row.baselineID = baseline.id; row.personId = PersonStore.shared.selectedID
+        row.savedMs = baseline.capturedAtMs; row.camera = baseline.sourceCamera
+        row.faceDirectionVersion = baseline.coordinateVersion; row.cameraOrientationVersion = baseline.orientationVersion
+        logger.write(row)
+        engine.setBaseline(Self.engineBaseline(metrics), part: .face)
+        comparing = .saved; savedFromMs = baseline.capturedAtMs; usedFace = (baseline.capturedAtMs, metrics)
+        defaultBaselineID = baseline.id
+        baselineReady = true; baselineSec = nil; baselineWait = nil
+        baselineStats = Self.engineBaseline(metrics)
+        insufficient = Metric.main.filter { $0.isFace && metrics[$0.rawValue]?.insufficient != false }
+        link.baseline = LiveBaseline(startedMs: baseline.capturedAtMs, tMs: now, metrics: metrics.filter { Metric(rawValue: $0.key)?.isMain == true }, baselineID: baseline.id, personID: PersonStore.shared.selectedID, source: "default_face")
+    }
+
+    private func applySavedFace(_ sv: SavedBaseline, sourceCamera: String, isCrossCamera: Bool, now: Int64) {
         // 表情の部分（v1.5 までに保存した普段の声の数値は、本人以外の声も入っているので使わない）
         // 顔の点の距離（v1.17〜）は保存した普段では比べない：顔の向き・カメラとの距離で値がずれるため（記録 234756：保存した普段は yaw 16°、その日は 3〜7° で
         // brow_inner_gap が何もしていないのに z −1〜−1.8）。その日の今日の普段がたまってから、from_today で足して比べる
@@ -1160,19 +1999,25 @@ final class AnalysisModel: ObservableObject {
                                  yawLimitDeg: Self.baselineYawLimit, warmupS: Self.baselineWarmup,
                                  minN: Self.minSamples, targetS: sv.targetS, blinkMasked: true, metrics: faceMetrics)
         row.source = BaselineSource.saved.rawValue; row.compared = true; row.part = BaselinePart.face.rawValue
-        row.savedMs = sv.savedMs; row.camera = sv.camera; row.faceBox = sv.faceBox; row.pose = sv.pose; row.asym = sv.asym
-        let floors = calibFloors(faceMetrics)
+        row.savedMs = sv.savedMs; row.camera = sourceCamera; row.faceBox = sv.faceBox; row.pose = sv.pose; row.asym = sv.asym
+        row.faceDirectionVersion = sv.faceDirectionVersion
+        row.cameraOrientationVersion = sv.cameraOrientationVersion
+        let floors = calibFloors(faceMetrics, cameraForBaseline: sourceCamera, allowCalibration: !isCrossCamera)
         setFloors(&row, floors)
         logger.write(row)
         engine.setBaseline(Self.engineBaseline(faceMetrics, floors: floors), part: .face, yaw: Self.baselineYaw(sv.pose))
         comparing = .saved
         savedFromMs = sv.savedMs
+        savedBaselineCamera = sourceCamera
+        savedBaselineUsesOtherCamera = isCrossCamera
+        activeSavedFaceBaseline = sv
         usedFace = (sv.savedMs, faceMetrics)
         // 保存した普段に無い指標（v1.12〜・v1.15〜で足した指標。保存したのが前の版のとき）
         missingInSaved = Metric.allCases.filter { $0.isFace && !$0.isGeometry && (faceMetrics[$0.rawValue].map { $0.insufficient } ?? true) }
         missingFilled = false
         geoWaitingToday = true
-        face.setPreferred(sv.faceBox)
+        // Face position/scale depends on camera and framing; don't reuse it for another camera.
+        face.setPreferred(isCrossCamera ? nil : sv.faceBox)
     }
 
     /// 声の部分（v1.6〜に保存したものがあれば、すぐ声も比べ始める。今日の声の普段はうしろで集める）
@@ -1255,6 +2100,8 @@ final class AnalysisModel: ObservableObject {
         row.part = BaselinePart.face.rawValue
         row.eyesClosedS = (baselineEyesClosedS * 10).rounded() / 10
         row.camera = (lensInUse ?? camera.lens).rawValue
+        row.faceDirectionVersion = FaceDirection.version
+        row.cameraOrientationVersion = CameraManager.orientationVersion
         row.pose = pose
         row.asym = asymStats.isEmpty ? nil : asymStats.mapValues { w in   // 左右の差の普段（v1.12〜）
             BaselineRecord.Stat(n: w.n, mean: (w.mean * 10000).rounded() / 10000, std: (w.std * 10000).rounded() / 10000, insufficient: w.n < Self.minSamples)
@@ -1275,7 +2122,9 @@ final class AnalysisModel: ObservableObject {
         baselineReady = true
         todayShown = useToday
         todayBaseline = SavedBaseline(metrics: out, camera: (lensInUse ?? camera.lens).rawValue, targetS: baselineTarget,
-                                      savedMs: Self.nowMs(), faceBox: faceBox, pose: pose, asym: row.asym)
+                                      savedMs: Self.nowMs(), faceBox: faceBox, pose: pose, asym: row.asym,
+                                      faceDirectionVersion: FaceDirection.version,
+                                      cameraOrientationVersion: CameraManager.orientationVersion)
         saveTodayIfNew()   // 人を選んでいて、保存した普段がまだ無ければ保存する（あれば、画面に出して取ったときだけ保存し直すか聞く）
     }
 
@@ -1284,8 +2133,9 @@ final class AnalysisModel: ObservableObject {
     /// v1.17〜：顔の点の距離もいつもここで足す（保存した普段では比べない）。足した指標の目の向きの判定は、今日の普段の yaw（from_today_yaw_deg）で
     private func fillMissingFromToday(_ today: [String: BaselineRecord.Stat], used: (startedMs: Int64, metrics: [String: BaselineRecord.Stat]),
                                       todayYaw: Double?) {
-        let add = (missingInSaved + Metric.geometry).filter { today[$0.rawValue].map { !$0.insufficient } ?? false }
-        guard !add.isEmpty, let p = PersonStore.shared.selected, let sv = p.saved(for: (lensInUse ?? camera.lens).rawValue) else { return }
+        let candidateMetrics = savedBaselineUsesOtherCamera ? Metric.geometry : (missingInSaved + Metric.geometry)
+        let add = candidateMetrics.filter { today[$0.rawValue].map { !$0.insufficient } ?? false }
+        guard !add.isEmpty, let sv = activeSavedFaceBaseline else { return }
         var merged = used.metrics
         for m in add { merged[m.rawValue] = today[m.rawValue] }
         let now = Self.nowMs()
@@ -1293,10 +2143,14 @@ final class AnalysisModel: ObservableObject {
                                  yawLimitDeg: Self.baselineYawLimit, warmupS: Self.baselineWarmup,
                                  minN: Self.minSamples, targetS: sv.targetS, blinkMasked: true, metrics: merged)
         row.source = BaselineSource.saved.rawValue; row.compared = true; row.part = BaselinePart.face.rawValue
-        row.savedMs = sv.savedMs; row.camera = sv.camera; row.faceBox = sv.faceBox; row.pose = sv.pose; row.asym = sv.asym
+        row.savedMs = sv.savedMs; row.camera = savedBaselineCamera ?? sv.camera
+        row.faceBox = savedBaselineUsesOtherCamera ? nil : sv.faceBox
+        row.pose = sv.pose; row.asym = sv.asym
+        row.faceDirectionVersion = sv.faceDirectionVersion
+        row.cameraOrientationVersion = sv.cameraOrientationVersion
         row.fromToday = add.map(\.rawValue)
         row.fromTodayYawDeg = todayYaw
-        let floors = calibFloors(merged)
+        let floors = calibFloors(merged, cameraForBaseline: row.camera, allowCalibration: !savedBaselineUsesOtherCamera)
         setFloors(&row, floors)
         logger.write(row)
         engine.setBaseline(Self.engineBaseline(merged, floors: floors), part: .face, yaw: Self.baselineYaw(sv.pose),
@@ -1410,8 +2264,12 @@ final class AnalysisModel: ObservableObject {
     }
 
     /// 選んだ人の最大（v1.18〜、試すモード）から、この普段で使う標準偏差の下限（指標の下限より小さくなるものだけ）。最大が無い人は空
-    private func calibFloors(_ metrics: [String: BaselineRecord.Stat]) -> [Metric: Double] {
+    private func calibFloors(_ metrics: [String: BaselineRecord.Stat], cameraForBaseline: String? = nil,
+                             allowCalibration: Bool = true) -> [Metric: Double] {
+        guard allowCalibration else { return [:] }
         guard let cal = PersonStore.shared.selected?.calibration else { return [:] }
+        let baselineCamera = cameraForBaseline ?? (lensInUse ?? camera.lens).rawValue
+        guard cal.camera == baselineCamera else { return [:] }
         return Calibration.floors(ref: { m in
             guard let st = metrics[m.rawValue], !st.insufficient else { return nil }
             return st.median ?? st.mean
@@ -1427,8 +2285,10 @@ final class AnalysisModel: ObservableObject {
 
     private func update(_ r: FaceAnalyzer.Result, audio a: AudioAnalyzer.Snapshot, tMs: Int64, voiceSelf: Bool?, voiceFaceValid: Bool,
                         voiceReason: VoiceSelfTracker.Reason? = nil) {
+        guard cameraActive, r.captureMs >= minimumCurrentCameraCaptureMs else { return }
         watchGap(tMs: tMs)   // コマが来なかった間（v1.19〜）
-        guard cameraActive else { return }
+        latestAnalysisAt = Date()
+        latestFaceMeasurementAt = Double(r.captureMs) / 1000
         collectVoice(tMs: tMs, voiceSelf: voiceSelf, faceValid: r.face && voiceFaceValid, reason: voiceReason, audio: a)
         speakerGateFrame(tMs: tMs, voiceSelf: voiceSelf, reason: voiceReason?.rawValue)
         if a.at > lastAudioAtCoverage, let db = a.rmsDb {   // 音の塊ごとに1回
@@ -1510,7 +2370,7 @@ final class AnalysisModel: ObservableObject {
             if let f0 = a.f0Hz { engineVoice[.f0Hz] = Double(f0) }
         }
         let input = DiffInput(t: epochT, face: r.face, yaw: r.pose?.yaw, faceValues: Self.faceValues(r), blink: blink,
-                              voice: engineVoice, voiceSelf: voiceSelf)
+                              voice: engineVoice, voiceSelf: voiceSelf, voiceAvailable: a.at > 0)
         engine.add(input)
         cueInput(input)   // 試すモードの間（v1.20〜）
         writeCoChanges()
@@ -1532,6 +2392,7 @@ final class AnalysisModel: ObservableObject {
         latMs = latSum / Double(frames)
         rmsDb = a.rmsDb
         f0Hz = a.f0Hz
+        f0MeasurementAt = a.f0Hz == nil ? nil : a.at
         pitchRatio = pitchCoverage.ratio(now: CACurrentMediaTime())
 
         // 今の値
@@ -1645,6 +2506,26 @@ final class AnalysisModel: ObservableObject {
         guard !link.viewers.isEmpty, now - lastLiveSent >= 0.09 else { return }
         lastLiveSent = now
         let captureMs = Int64((Date().timeIntervalSince1970 - (now - Double(r.captureMs) / 1000)) * 1000)
+        let recordingID = running ? currentRecordingId : nil
+        let selected = PersonStore.shared.selected
+        let caregiverNames = speakerOn
+            ? CaregiverStore.shared.voiceSpeakerProfiles().filter { $0.speaker?.model == SpeakerCriteria.model }
+                .map { LiveProfileName(id: $0.id, name: $0.name) }
+            : []
+        link.updateProfileRoster(LiveProfileRoster(sessionID: recordingID,
+            subjectID: recordingID == nil ? nil : selected?.id,
+            subjectName: recordingID == nil ? nil : selected?.displayName, caregivers: caregiverNames))
+        let activeChanges: [LiveChangeRecord] = recordingID.map { sessionID in
+            diffItems.compactMap { item in
+                guard let start = item.startT, let end = item.endT else { return nil }
+                let startMs = Int64((start * 1000).rounded()), endMs = Int64((end * 1000).rounded())
+                return LiveChangeRecord(id: "\(sessionID):\(item.target.key):\(startMs)", sessionID: sessionID,
+                    target: item.target.key, label: item.shortText, above: item.above,
+                    startMs: startMs, endMs: endMs, durationMs: max(0, endMs - startMs), state: "ongoing")
+            }
+        } ?? []
+        let rmsAtMs: Int64? = a.at.isFinite && a.at > 0
+            ? Int64(((Date().timeIntervalSince1970 - (now - a.at)) * 1000).rounded()) : nil
         let r1 = { (x: Double) in (x * 10).rounded() / 10 }
         let shape = faceShape?.mapValues { ($0 * 1000).rounded() / 1000 }
         link.send(LiveState(
@@ -1654,7 +2535,7 @@ final class AnalysisModel: ObservableObject {
             values: r.face ? Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, ($0.value * 1000).rounded() / 1000) }) : nil,
             rmsDb: a.rmsDb.map(Double.init), f0Hz: a.f0Hz.map(Double.init),
             differences: differences,
-            baselineSec: comparing == nil ? baselineSec : nil, baselineTotal: Int(baselineTarget), baselineReady: comparing != nil,
+            baselineSec: comparing == nil ? baselineSec : nil, baselineTotal: Int(baselineTarget), baselineReady: baselineReady,
             baselineWait: baselineWait, insufficient: insufficient.map(\.label),
             recording: running, sessionStartedMs: sessionStartedAt.map { Int64($0.timeIntervalSince1970 * 1000) },
             scene: scene?.rawValue,
@@ -1666,9 +2547,24 @@ final class AnalysisModel: ObservableObject {
             directionVersion: FaceDirection.version,
             voiceOn: running ? engine.active[.voiceOn] != nil : nil,
             voiceWait: running && voiceSec != nil ? voiceWait : nil,
-            personName: running ? PersonStore.shared.selected?.displayName : nil,
+            personName: running ? selected?.displayName : nil,
             markDetails: running ? (PersonStore.shared.selected?.markOptions ?? .initial).header : nil,
-            pastMarks: running ? pastMarks.summary(for: PastMarks.key(lastChange?.diffs ?? [])) : nil))
+            pastMarks: running ? pastMarks.summary(for: PastMarks.key(lastChange?.diffs ?? [])) : nil,
+            sessionID: recordingID, subjectID: recordingID == nil ? nil : selected?.id,
+            rmsAtMs: rmsAtMs, activeChanges: activeChanges, speakerEnabled: running ? speakerOn : nil,
+            defaultBaselineID: defaultBaselineID, baselineSource: comparing == nil ? nil : "default_face",
+            baselineLoaded: defaultBaselineID != nil && comparing != nil,
+            baselineStatus: baselineWait ?? (comparing != nil ? "デフォルト基準線で比較中" : nil),
+            cameraPosition: (lensInUse ?? camera.lens).rawValue,
+            faceAcquisitionStatus: readable ? "取得中" : "取得不能"))
+    }
+
+    private func makeLiveChange(_ segment: DiffSegment, sessionID: String, state: String) -> LiveChangeRecord {
+        let startMs = Int64((segment.startT * 1000).rounded()), endMs = Int64((segment.endT * 1000).rounded())
+        return LiveChangeRecord(id: "\(sessionID):\(segment.target.key):\(startMs)", sessionID: sessionID,
+            target: segment.target.key, label: segment.message,
+            above: segment.target.isFact ? nil : segment.above, startMs: startMs, endMs: endMs,
+            durationMs: max(0, endMs - startMs), state: state)
     }
 
     /// 映っている顔の数が変わって0.5秒続いたら、event（kind: "faces"、count）を書く。最初に決まった数は書かない
@@ -1738,6 +2634,33 @@ final class AnalysisModel: ObservableObject {
     /// DiffEngine が判定した違いを、画面・見る側・記録の change に出す。
     /// z =（0.3秒でならした今の値 − 普段の平均）÷ max(普段の標準偏差, 下限)。|z| ≥ 2 が 0.5秒続いたら違い、|z| < 1.5 が 0.5秒で終わり
     private func updateDifferences(latestT: Double, faceReadable: Bool) {
+        let newlyEnded = engine.finished.filter(\.shown)
+        if !newlyEnded.isEmpty {
+            var known = Set(recentEndedChanges.map(\.id))
+            let additions = newlyEnded.filter { known.insert($0.id).inserted }
+            recentEndedChanges.append(contentsOf: additions)
+            for segment in additions {
+                let state: String = switch segment.endReason {
+                case .unavailable: "interrupted"
+                case .recordingEnded: "recording_ended"
+                case .natural: "ended"
+                }
+                if segment.target == .voiceOn {
+                    let startMs = Int64((segment.startT * 1000).rounded())
+                    let endMs = Int64((segment.endT * 1000).rounded())
+                    var event = EventRecord(tMs: endMs, kind: "voice_candidate_interval", value: .text(state))
+                    event.startMs = startMs
+                    event.endMs = endMs
+                    event.durationS = max(0, segment.seconds)
+                    if segment.endReason == .unavailable { event.reason = "face_or_camera_unavailable" }
+                    logger.write(event, notBefore: endMs)
+                }
+                if let sessionID = currentRecordingId {
+                    link.sendChange(makeLiveChange(segment, sessionID: sessionID, state: state))
+                }
+            }
+            if recentEndedChanges.count > 24 { recentEndedChanges.removeFirst(recentEndedChanges.count - 24) }
+        }
         // グラフの「目を閉じていた時間」の薄い帯（終わったものと、続いているもの）
         for s in engine.finished where s.target == .eyesClosed { graph.setClosed(s) }
         if let s = engine.active[.eyesClosed] { graph.setClosed(s) }
@@ -1747,14 +2670,17 @@ final class AnalysisModel: ObservableObject {
         let keys = shown.map(\.key)
         let diffKeys = keys.filter { !$0.hasPrefix(DiffTarget.voiceOnKey + ":") }   // 声が出たは違いの数に入れない（v1.7〜）
         if differences != messages { differences = messages; diffTargets = shown.map(\.target) }
-        let items = shown.map { DiffItem(target: $0.target, above: $0.above, seconds: Int(max(0, latestT - $0.startT))) }
+        let items = shown.map { DiffItem(target: $0.target, above: $0.above,
+            seconds: Int(max(0, latestT - $0.startT)), startT: $0.startT, endT: $0.endT) }
         if diffItems != items { diffItems = items }
         if meterZ != engine.z { meterZ = engine.z }
         if eyesOffYaw != engine.eyesYawExcluded { eyesOffYaw = engine.eyesYawExcluded }
         let dm = Dictionary(uniqueKeysWithValues: shown.compactMap { s in s.metric.map { ($0, s.above) } })
         if diffMetrics != dm { diffMetrics = dm }
         // 見る側へは今までの6つだけ（v1.12 の表情のまとまりは送らない）
-        liveZ = Dictionary(uniqueKeysWithValues: engine.z.filter(\.key.isMain).map { ($0.key.rawValue, ($0.value * 100).rounded() / 100) })
+        // Viewer に送る顔の z は、データタブと顔模型の比較表示で共用する。
+        // 音声指標も従来どおり main のみ送る。
+        liveZ = Dictionary(uniqueKeysWithValues: engine.z.filter { $0.key.isFace }.map { ($0.key.rawValue, ($0.value * 100).rounded() / 100) })
         liveDiffs = shown.map { LiveDiff(metric: $0.target.key, above: $0.above, seconds: Int(max(0, latestT - $0.startT))) }
 
         if lastChange == nil || lastChange!.diffs != keys || lastChange!.faceReadable != faceReadable {
@@ -1764,6 +2690,7 @@ final class AnalysisModel: ObservableObject {
             cueChange(tMs: e.tMs, keys: keys)   // 試すモードの結果は、撮る側の change と同じ数え方（v1.20〜）
             e.faceReadable = faceReadable
             e.baseline = comparing?.rawValue   // どちらの普段で比べたか
+            e.baselineID = defaultBaselineID; e.personId = PersonStore.shared.selectedID
             logger.write(e)
         }
     }
@@ -1954,8 +2881,21 @@ extension AnalysisModel {
 
     /// カメラの割り込み（AVCaptureSession.wasInterrupted の理由 / 終わりは nil）
     func cameraInterrupted(_ reason: String?) {
+        if let reason {
+            if faceRegistrationAccumulator != nil { finishFaceRegistrationScan(outcome: .interrupted) }
+            cameraInterruptionReason = reason
+            previewFace = nil
+            lastPreviewFaceHost = -.infinity
+            guard running else { return }
+            noteGap("camera_interrupted:\(reason)")
+            engine.interruptVoiceOn()
+            if engine.processedT.isFinite {
+                updateDifferences(latestT: engine.processedT, faceReadable: false)
+            }
+        } else {
+            cameraInterruptionReason = nil
+        }
         guard running else { return }
-        if let reason { noteGap("camera_interrupted:\(reason)") }
         logger.write(EventRecord(tMs: Self.nowMs(), kind: reason == nil ? "camera_interruption_ended" : "camera_interrupted",
                                  value: reason.map { .text($0) }))
     }
@@ -1990,6 +2930,7 @@ extension AnalysisModel {
         e.reason = FrameGap.reason(notes: notes,
                                   delivered: delivered, dropped: dropped, dropReason: cam.dropReason, submitted: submitted, returned: returned)
         logger.write(e)
+        engine.interruptVoiceOn()
     }
 
 

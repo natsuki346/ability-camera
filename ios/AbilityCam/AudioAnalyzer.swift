@@ -20,9 +20,29 @@ struct AudioSessionSummary: Encodable {
 }
 
 /// マイクから音量と声の高さをその場で計算する。音声そのものは保存しない。
-final class AudioAnalyzer {
+/// Analyzer callbacks are installed before capture starts; current snapshots use `lock` and
+/// each live input source is consumed serially (microphone tap or XIAO replay).
+final class AudioAnalyzer: @unchecked Sendable {
     private(set) var sessionSummary = AudioSessionSummary(category: "", mode: "", voiceProcessing: false, otherAudioPlaying: false, mixWithOthers: false, inputGainSettable: false, inputSampleRateHz: 0, inputChannelCount: 0)
-    struct Snapshot { var rmsDb: Float?; var f0Hz: Float?; var at: CFTimeInterval = 0 }   // at = 計算した時刻（CACurrentMediaTime）
+    struct Snapshot {
+        var rmsDb: Float?; var f0Hz: Float?; var at: CFTimeInterval = 0   // at = 計算した時刻（CACurrentMediaTime）
+        // XIAO の音声を撮影時刻で対応付けたとき（AudioTimeline）：区間の始まり（撮影時刻と同じ時計の epoch ms）と対応の結果
+        var sampleStartMs: Int64? = nil
+        var match: AudioMatch? = nil
+        /// 対応する音の区間があったか（記録の audio_available）。XIAO は match == .ok、iPhone のマイクは今まで通り at > 0
+        var isAvailable: Bool { AudioMatch.available(match, at: at) }
+
+        /// XiaoAVJoin の結果から。at は区間の始まりを CACurrentMediaTime の時計に直したもの
+        static func joined(_ lookup: AudioLookup) -> Snapshot {
+            guard lookup.match == .ok, let f = lookup.feature else { return Snapshot(match: lookup.match) }
+            let ageS = Date().timeIntervalSince1970 - Double(f.startMs) / 1000
+            return Snapshot(rmsDb: f.rmsDb, f0Hz: f.f0Hz, at: max(CACurrentMediaTime() - ageS, 1e-6),
+                            sampleStartMs: f.startMs, match: .ok)
+        }
+    }
+
+    /// XIAO の音声の区間（撮影時刻で顔のコマと対応付ける。AnalysisModel の XiaoAVJoin が引く）
+    let xiaoTimeline = AudioTimelineStore()
 
     private let engine = AVAudioEngine()
     private let lock = NSLock()
@@ -34,9 +54,10 @@ final class AudioAnalyzer {
     private var transcriptionTask: SFSpeechRecognitionTask?
     private var transcriptionRecognizer: SFSpeechRecognizer?
     private var transcriptionToken: UUID?
-    private var transcriptionHandler: ((String?, Bool, String?) -> Void)?
+    private var transcriptionHandler: ((String?, Bool, Bool, String?) -> Void)?
     private var transcriptionOwnsEngine = false
     private var transcriptionStartedAtMs: Int64?
+    private var transcriptionLastSegmentEnd: TimeInterval?
 
     var current: Snapshot {
         lock.lock(); defer { lock.unlock() }
@@ -76,13 +97,7 @@ final class AudioAnalyzer {
         pitch.reset()
         guard !tapInstalled else { return }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, when in
-            self?.analyze(buf, sampleRate: sr)
-            self?.blocks(buf, sampleRate: sr, hostTime: when.hostTime)
-            self?.appendTranscriptionBuffer(buf)
-            if let self, let sp = self.speaker {   // 声が出ているか：f0 がある、または声の大きさがしきい値以上（v1.10.2〜）
-                let c = self.current
-                sp.feed(buf, hostTime: when.hostTime, voiced: SpeakerMath.voiced(f0: c.f0Hz != nil, rmsDb: c.rmsDb), f0: c.f0Hz != nil)
-            }
+            self?.consume(buf, sampleRate: sr, hostTime: when.hostTime, appendToTranscription: true)
         }
         tapInstalled = true
         do { try engine.start() }
@@ -99,7 +114,7 @@ final class AudioAnalyzer {
 
     /// Uses the active Cam microphone tap when recording. Otherwise this same analyzer temporarily owns the tap.
     /// Recognition requires on-device support; raw buffers are never written to disk or sent by this app.
-    func beginOnDeviceTranscription(update: @escaping (String?, Bool, String?) -> Void) async throws -> Int64 {
+    func beginOnDeviceTranscription(update: @escaping (String?, Bool, Bool, String?) -> Void) async throws -> Int64 {
         guard !transcriptionIsActive() else { throw AudioTranscriptionError.alreadyRunning }
         let speechStatus: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
@@ -123,6 +138,7 @@ final class AudioAnalyzer {
             handler: update, ownsEngine: ownsEngine, startedAt: startedAt)
         let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             self?.deliverTranscription(token: token, text: result?.bestTranscription.formattedString,
+                                       segments: result?.bestTranscription.segments ?? [],
                                        isFinal: result?.isFinal ?? false, error: error?.localizedDescription)
         }
         if !attachTranscriptionTask(task, token: token) { task.cancel() }
@@ -153,33 +169,91 @@ final class AudioAnalyzer {
         request?.append(buffer)
     }
 
-    private func deliverTranscription(token: UUID, text: String?, isFinal: Bool, error: String?) {
-        let delivery: (handler: ((String?, Bool, String?) -> Void)?, stopEngine: Bool)? = transcriptionLock.withLock {
+    /// Consume one XIAO v0 PCM chunk through the same RMS, pitch, audio-block, and speaker paths
+    /// as the microphone tap. The input bytes are decoded in memory and are not retained.
+    @discardableResult
+    func ingestXiaoPCM16LE(_ data: Data, capturedAtUnixMs: Int64,
+                           notBeforeUnixMs: Int64? = nil) -> Bool {
+        let sampleRate = 16_000.0
+        guard data.count == 32_000,
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                         channels: 1, interleaved: false) else { return false }
+        // 区切り方（2048 サンプルずつ）と区間の始まり・終わりは XiaoPCM（AudioTimeline.swift）
+        for block in XiaoPCM.blocks(byteCount: data.count, capturedAtUnixMs: capturedAtUnixMs) {
+            let firstAllowedSample = XiaoPCM.firstSampleAtOrAfter(
+                capturedAtUnixMs: capturedAtUnixMs, cutoffUnixMs: notBeforeUnixMs)
+            let start = max(block.startSample, firstAllowedSample)
+            let count = block.startSample + block.count - start
+            guard count >= 512 else { continue }
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+                  let channel = buffer.floatChannelData?[0] else { return false }
+            buffer.frameLength = AVAudioFrameCount(count)
+            for index in 0..<count {
+                channel[index] = XiaoPCM.sample(data, start + index)
+            }
+            let captureS = Double(capturedAtUnixMs) / 1000 + Double(start) / sampleRate
+            let age = Date().timeIntervalSince1970 - captureS
+            let hostS = max(0, CACurrentMediaTime() - age)
+            let hostTime = AVAudioTime.hostTime(forSeconds: hostS)
+            let sampleStartMs = capturedAtUnixMs + Int64(start) * 1000 / Int64(sampleRate)
+            consume(buffer, sampleRate: Float(sampleRate), hostTime: hostTime, appendToTranscription: false,
+                    sampleStartMs: sampleStartMs)
+        }
+        return true
+    }
+
+    /// sampleStartMs：XIAO の区間の始まり（epoch ms）。あれば analyze が xiaoTimeline に区間を足す（iPhone のマイクは nil）
+    private func consume(_ buffer: AVAudioPCMBuffer, sampleRate: Float, hostTime: UInt64,
+                         appendToTranscription: Bool, sampleStartMs: Int64? = nil) {
+        analyze(buffer, sampleRate: sampleRate, sampleStartMs: sampleStartMs)
+        blocks(buffer, sampleRate: sampleRate, hostTime: hostTime)
+        if appendToTranscription { appendTranscriptionBuffer(buffer) }
+        if let speaker {
+            let snapshot = current
+            speaker.feed(buffer, hostTime: hostTime,
+                         voiced: SpeakerMath.voiced(f0: snapshot.f0Hz != nil, rmsDb: snapshot.rmsDb),
+                         f0: snapshot.f0Hz != nil)
+        }
+    }
+
+    private func deliverTranscription(token: UUID, text: String?, segments: [SFTranscriptionSegment], isFinal: Bool, error: String?) {
+        let delivery: (handler: ((String?, Bool, Bool, String?) -> Void)?, stopEngine: Bool, startsNewSegment: Bool)? = transcriptionLock.withLock {
             guard transcriptionToken == token else { return nil }
             let handler = transcriptionHandler
+            let startsNewSegment: Bool
+            if let start = segments.first?.timestamp, let previousEnd = transcriptionLastSegmentEnd {
+                startsNewSegment = start > previousEnd + 0.25
+            } else {
+                startsNewSegment = false
+            }
+            if let lastEnd = segments.map({ $0.timestamp + $0.duration }).max() {
+                transcriptionLastSegmentEnd = max(transcriptionLastSegmentEnd ?? 0, lastEnd)
+            }
             let terminal = isFinal || error != nil
             let stopEngine = terminal && transcriptionOwnsEngine
             if terminal {
                 transcriptionRequest = nil; transcriptionTask = nil; transcriptionRecognizer = nil
                 transcriptionToken = nil; transcriptionHandler = nil; transcriptionOwnsEngine = false; transcriptionStartedAtMs = nil
+                transcriptionLastSegmentEnd = nil
             }
-            return (handler, stopEngine)
+            return (handler, stopEngine, startsNewSegment)
         }
         guard let delivery else { return }
         let reportedError = error ?? (isFinal && (text?.isEmpty ?? true) ? "文字起こし結果がありません" : nil)
-        DispatchQueue.main.async { delivery.handler?(text, isFinal, reportedError) }
+        DispatchQueue.main.async { delivery.handler?(text, isFinal, delivery.startsNewSegment, reportedError) }
         if delivery.stopEngine { stop() }
     }
 
     private func abortTranscription(message: String?, stopOwnedEngine: Bool) {
-        let state = transcriptionLock.withLock { () -> (SFSpeechRecognitionTask?, ((String?, Bool, String?) -> Void)?, UUID?, Bool) in
+        let state = transcriptionLock.withLock { () -> (SFSpeechRecognitionTask?, ((String?, Bool, Bool, String?) -> Void)?, UUID?, Bool) in
             let state = (transcriptionTask, transcriptionHandler, transcriptionToken, stopOwnedEngine && transcriptionOwnsEngine)
             transcriptionRequest = nil; transcriptionTask = nil; transcriptionRecognizer = nil
             transcriptionToken = nil; transcriptionHandler = nil; transcriptionOwnsEngine = false; transcriptionStartedAtMs = nil
+            transcriptionLastSegmentEnd = nil
             return state
         }
         state.0?.cancel()
-        if let message, state.2 != nil { DispatchQueue.main.async { state.1?(nil, false, message) } }
+        if let message, state.2 != nil { DispatchQueue.main.async { state.1?(nil, false, false, message) } }
         if state.3 { stop() }
     }
 
@@ -188,11 +262,12 @@ final class AudioAnalyzer {
     }
 
     private func installTranscription(request: SFSpeechAudioBufferRecognitionRequest, recognizer: SFSpeechRecognizer,
-                                      token: UUID, handler: @escaping (String?, Bool, String?) -> Void,
+                                      token: UUID, handler: @escaping (String?, Bool, Bool, String?) -> Void,
                                       ownsEngine: Bool, startedAt: Int64) {
         transcriptionLock.withLock {
             transcriptionRequest = request; transcriptionRecognizer = recognizer; transcriptionToken = token
             transcriptionHandler = handler; transcriptionOwnsEngine = ownsEngine; transcriptionStartedAtMs = startedAt
+            transcriptionLastSegmentEnd = nil
         }
     }
 
@@ -226,22 +301,23 @@ final class AudioAnalyzer {
         cb(startMs, (Double(step) / Double(sr) * 1000 * 100).rounded() / 100, out)
     }
 
-    private func analyze(_ buf: AVAudioPCMBuffer, sampleRate sr: Float) {
+    private func analyze(_ buf: AVAudioPCMBuffer, sampleRate sr: Float, sampleStartMs: Int64? = nil) {
         guard let x = buf.floatChannelData?[0] else { return }
         let n = min(Int(buf.frameLength), 4096)
         guard n >= 512 else { return }
 
-        var meanSq: Float = 0
-        vDSP_measqv(x, 1, &meanSq, vDSP_Length(n))
-        let rms = sqrt(meanSq)
-        let db = rms > 0 ? 20 * log10(rms) : -100
-        let now = CACurrentMediaTime()
-        // 声の高さ（v1.6.2〜、Pitch.swift）：音の下限は -60dBFS。雑音は声らしさ（自己相関の山の高さ）で除く
-        let f0 = db < PitchCriteria.floorDb ? nil : pitch.estimate(x, n: n, sampleRate: sr, t: now).f0
+        // RMS と f0 の計算は AudioMeasure（式は変えずに移した）
+        let m = AudioMeasure.measure(x, n: n, sampleRate: sr, pitch: &pitch, clock: { CACurrentMediaTime() })
+        let db = m.db, f0 = m.f0, now = m.now
 
         lock.lock()
         latest = Snapshot(rmsDb: (db * 10).rounded() / 10, f0Hz: f0.map { ($0 * 10).rounded() / 10 }, at: now)
         lock.unlock()
+        // XIAO：撮影時刻と同じ時計の区間として残す（値は記録に書くのと同じ 0.1 の丸め）
+        if let s = sampleStartMs {
+            xiaoTimeline.append(AudioFeature(startMs: s, endMs: XiaoPCM.endMs(startMs: s, samples: n, sampleRate: Double(sr)),
+                                             rmsDb: (db * 10).rounded() / 10, f0Hz: f0.map { ($0 * 10).rounded() / 10 }))
+        }
         onLevel?(now, (db * 10).rounded() / 10)
     }
 }

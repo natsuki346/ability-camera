@@ -29,6 +29,16 @@ enum Palette {
         }
     }
 
+    /// 話者の区別の棒・凡例の色（2026-11-21〜、撮る側・見る側・リプレイで同じ）。信号の色・オレンジは使わない。
+    /// 記録している人＝焦げ茶（声の色）、登録した介助者＝青灰、だれに近いか分からない・区間なし＝灰。地は白なので固定の色
+    static func speaker(_ kind: SpeakerCandidateKind) -> Color {
+        switch kind {
+        case .subjectCandidate: Color(UIColor(hex: 0x6B4E3D))
+        case .caregiverCandidate: Color(UIColor(hex: 0x5B7FA6))
+        case .unknown: Color(UIColor(hex: 0x7D848C))
+        }
+    }
+
     /// 違いの種類ごとの文字の色
     static func text(_ t: DiffTarget) -> Color {
         switch t {

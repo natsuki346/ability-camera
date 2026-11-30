@@ -190,3 +190,25 @@ PITCH_FLOOR_DB=-55 .venv/bin/python pitch_check.py 音.wav   # 音の下限を�
 `FaceBelowTest` は、表情の「いつもより弱い」が初めは区間・10分あたりに入らず参考の欄に出ること、`face_below_counts: true` なら区間に入ることを確かめる。
 `tests/fixture_basic.jsonl` は人の記録ではなく、区間・短い動き・ヒステリシス・判定対象外・取り直し・顔の向き（`head_turn`）を確かめるための作り物。
 `test_review.py` の `HeadTurnTest` は、顔の向きの決まり（0.5秒・15°/35° のヒステリシス・見えなくなる直前の角度・斜め）と、記録に書いた `head_turn` を1コマごとの向きから数え直すと同じになることを確かめる（アプリの `HeadTurnTracker` を変えたら `review.head_states` も同じに変える）。
+
+## XIAO 60秒フレーム計測（`xiao_trial_report.py`）
+
+XIAOシリアル、Mac受信器stdout、iPhoneコンソール、iPhone観察JSONLを、撮影時刻・端末ID・連番で照合して60秒分を集計する。開始時刻はXIAOの`[trial] stage=start start_ms=...`を優先し、次にiPhoneの`[xiao-trial] stage=start_ms`、JSONLヘッダーの`started_at_ms`を使う。複数試行が同じログにある場合、`--start-ms`で対象窓を指定すると最も近いXIAO試行サマリーを選ぶ。XIAOの`time_basis=xiao_uptime`は相対時刻なのでMac/iPhone/JSONLとの照合を抑止する。Mac受信件数は`[receiver] stage=start/end`が60秒窓を覆う場合のみ確定値にする。
+
+```sh
+python3 analysis/xiao_trial_report.py \
+  --xiao /path/to/xiao-serial.log \
+  --mac /path/to/mac-receiver.log \
+  --iphone /path/to/iphone-console.log \
+  --jsonl /path/to/ability-cam-日時.jsonl \
+  --device-id xiao-01
+```
+
+出力はXIAO送信成功、Mac受信、iPhone取得、解析開始・完了、プレビュー更新、JSONL保存を段階別に数え、保存fps、保存フレーム間隔の中央値/P95/最大、顔取得率、取得バッチ内の省略、解析待ち置換、音声行・RMSブロック数を出す。XIAOの60秒試験サマリーがあれば目標/達成fps、JPEGサイズ、取得時間、camera_fb timestampの古さ、画像/音声HTTP時間、成功・失敗・dropも表示する。ログに時刻・ID・連番がなく同一フレームと確定できない項目は「未確認」にする。
+
+更新後はXIAO音声送信、Mac音声受信、iPhone取得も端末ID・音声連番・captured_msで記録し、送信→Mac受信の連番一致数を出す。iPhoneのJSONL音声行はRMSブロックへ展開された値で、XIAO音声連番を持たないため、取得から保存までの音声を同じseqで結ぶことは「未確認」として明示する。旧版の10秒statusしかない場合は、uptime窓の両端を指定したときだけ送受信差分を確定する。
+
+集計器の合成ログ確認:
+```sh
+python3 -m unittest analysis.tests.test_xiao_trial_report -v
+```

@@ -173,6 +173,24 @@ enum SessionStore {
         return out.values.sorted { $0.startedMs > $1.startedMs }
     }
 
+    /// Derive family-authored notes for the history row without changing the saved session summary.
+    static func additionalFamilyMarkCount(file: String) -> Int {
+        let source = dir.appendingPathComponent(file)
+        let sidecar = FamilyRecordFile.url(for: source)
+        guard FileManager.default.fileExists(atPath: sidecar.path),
+              let notes = try? FamilyRecordFile.load(for: source).filter({ $0.recordKind == "family_note" }),
+              !notes.isEmpty,
+              let data = try? Data(contentsOf: source, options: .mappedIfSafe) else { return 0 }
+        let markTimes = data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true).compactMap { line -> Int64? in
+            guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  row["type"] as? String == "event", row["kind"] as? String == "mark",
+                  let time = row["t_ms"] as? NSNumber else { return nil }
+            return time.int64Value
+        }
+        let represented = ReplayData.linkedFamilyNoteIDs(familyNotes: notes, markTimes: markTimes)
+        return notes.filter { !represented.contains($0.id) }.count
+    }
+
     /// 要約のない記録のファイル（今のセッションのものは除く）を見つけて、読み直して要約する。重いので裏のスレッドで呼ぶ
     static func recoverMissing(except current: String?) -> Int {
         let done = Set(load().map(\.file))

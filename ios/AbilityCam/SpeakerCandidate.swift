@@ -160,12 +160,17 @@ enum SpeakerCandidateDisplay {
         case .caregiverCandidate:
             guard let personID, let name = caregiverNames[personID], !name.isEmpty else { return "登録者不明" }
             return name
+        // 登録した名前だけ（「本人候補」「一致」は付けない。画面では「〇〇に近い（参考）」と続ける、wording-guide）
         case .subjectCandidate:
-            guard let personID, let name = subjectNames[personID], !name.isEmpty else { return "本人候補" }
-            return "\(name)（本人候補）"
-        case .unknown: return "不明"
+            guard let personID, let name = subjectNames[personID], !name.isEmpty else { return "記録している人" }
+            return name
+        case .unknown: return "だれに近いか分からない"
         }
     }
+
+    /// 画面の言い方（wording-guide）：「声：〇〇に近い（参考）」「声：だれに近いか分からない」。判定・一致・候補とは書かない
+    static let unknownVoiceText = "声：だれに近いか分からない"
+    static func voiceText(name: String) -> String { "声：\(name)に近い（参考）" }
 
     static func abbreviated(_ label: String, maximumCharacters: Int) -> String {
         guard maximumCharacters > 0, label.count > maximumCharacters else { return maximumCharacters > 0 ? label : "" }

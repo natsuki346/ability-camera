@@ -89,6 +89,19 @@ struct DiffItem: Equatable {
         }
         return result
     }
+
+    /// Returns the strongest active |z| per region. A metric without a baseline range cannot be colored.
+    static func faceHighlightStrengths(_ items: [DiffItem], z: [Metric: Double],
+                                       baseline: [Metric: DiffEngine.Stat]?) -> [FaceRegion: Double] {
+        var magnitudes: [FaceRegion: Double] = [:]
+        for item in items {
+            guard let region = item.region, case .metric(let metric) = item.target,
+                  metric.isFace, baseline?[metric] != nil,
+                  let score = z[metric], score.isFinite else { continue }
+            magnitudes[region] = max(magnitudes[region] ?? 0, abs(score))
+        }
+        return magnitudes
+    }
 }
 
 /// 登録基準との差を模型・説明文に共通表示する指標。表示専用で、イベント記録は作らない。
@@ -111,7 +124,8 @@ struct FaceMotionItem: Identifiable, Equatable {
         }
         // Secondary and geometry metrics intentionally have z values but no DiffEngine event segments.
         // Reuse the established start threshold for display; do not turn these into saved/logged events.
-        for metric in Metric.groups + Metric.geometry where !changes.contains(where: { $0.target == .metric(metric) }) {
+        for metric in Metric.groups + Metric.geometry
+            where !Metric.sideEyeOpenings.contains(metric) && !changes.contains(where: { $0.target == .metric(metric) }) {
             guard metric.isFace, let score = z[metric], abs(score) >= DiffCriteria.startZ,
                   let region = region(for: metric) else { continue }
             result.append(.init(region: region, metric: metric, label: displayComparison(metric, above: score > 0),
@@ -126,7 +140,7 @@ struct FaceMotionItem: Identifiable, Equatable {
     private static func region(for metric: Metric) -> FaceRegion? {
         switch metric {
         case .browDown, .browEyeGap, .browInnerGap, .browInnerEye, .browInnerGap2: .brows
-        case .eyeSquint, .orbit, .eyeOpen: .eyes
+        case .eyeSquint, .orbit, .eyeOpen, .eyeOpenLeft, .eyeOpenRight: .eyes
         case .noseLip: .nose
         case .mouthSmile, .jawOpen, .mouthTense, .cheekRaise, .mouthCorner: .mouth
         default: nil
@@ -138,7 +152,7 @@ struct FaceMotionItem: Identifiable, Equatable {
         case .browEyeGap: "眉と目の間が普段より\(above ? "広い" : "狭い")"
         case .browInnerGap, .browInnerGap2: "眉頭の間が普段より\(above ? "広い" : "狭い")"
         case .browInnerEye: "眉頭と目頭の間が普段より\(above ? "広い" : "狭い")"
-        case .eyeOpen: "目の開きが普段より\(above ? "大きい" : "小さい")"
+        case .eyeOpen, .eyeOpenLeft, .eyeOpenRight: "目の開きが普段より\(above ? "大きい" : "小さい")"
         case .mouthCorner: "口角の高さが普段より\(above ? "高い" : "低い")"
         default: "\(metric.label)動きが普段より\(above ? "強い" : "弱い")"
         }
@@ -162,7 +176,7 @@ struct FaceMotionSummary: View {
             if !faceAvailable {
                 Text("顔を取得できません").font(.caption).foregroundStyle(.secondary)
             } else if !baselineAvailable {
-                Text("模型に現在の顔形状を表示中。普段との差は未判定です。")
+                Text("模型に今の顔の形を表示しています。普段とはまだ比べていません。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if motions.isEmpty {
                 Text("表示基準を超える差は検出されていません").font(.caption).foregroundStyle(.secondary)
@@ -189,7 +203,7 @@ struct FaceMotionSummary: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            if !baselineAvailable { Text("普段との差は未判定（基準線未読込）").font(.caption2).foregroundStyle(.secondary) }
+            if !baselineAvailable { Text("普段とは比べていません（顔の普段を読み込めていません）").font(.caption2).foregroundStyle(.secondary) }
         }
         .padding(7)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,7 +261,7 @@ struct FaceRegionDetail: View {
                     }
                 }
                 if !baselineAvailable {
-                    Text("基準線未読込：普段との差は未判定です。")
+                    Text("顔の普段を読み込めていないため、普段とは比べていません。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if regionChanges.isEmpty {
                     Text("比較結果：この部位の変化は検出されていません。")
@@ -414,7 +428,7 @@ enum LiveText {
         if model.comparing == .saved {
             let at = model.savedFromMs.map { PersonPickerView.date(Date(timeIntervalSince1970: Double($0) / 1000)) } ?? ""
             if let id = model.defaultBaselineID {
-                return "\(face)・普段：本人のデフォルト基準線（ID \(id.prefix(8))・登録 \(at)）"
+                return "\(face)・普段：この人の顔の普段（ID \(id.prefix(8))・登録 \(at)）"
             }
             let source = model.savedBaselineCamera.flatMap { CameraLens(rawValue: $0)?.shortLabel } ?? ""
             let cameraNote = model.savedBaselineUsesOtherCamera ? "・別カメラ基準（撮影条件差あり）" : ""
@@ -472,6 +486,7 @@ struct DataTab: View {
                 section("顔の向き") {
                     Text(headText).font(.callout.weight(.medium)).foregroundStyle(Palette.head)
                 }
+                section("左右の目の開き") { eyeOpenings }
                 DisclosureGroup("声の照合（詳細）") {
                     speaker
                 }
@@ -534,7 +549,7 @@ struct DataTab: View {
     private var meters: some View {
         let last = graph.samples.last
         return VStack(spacing: 8) {
-            ForEach(Metric.allCases, id: \.self) { m in
+            ForEach(Metric.allCases.filter { !Metric.sideEyeOpenings.contains($0) }, id: \.self) { m in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Circle().fill(m.color).frame(width: 9, height: 9)
@@ -568,6 +583,48 @@ struct DataTab: View {
             text += "・いつもの範囲はまだありません"
         }
         return text
+    }
+
+    private var eyeOpenings: some View {
+        let leftBaseline = model.baselineStats?[.eyeOpenLeft]?.mean
+        let rightBaseline = model.baselineStats?[.eyeOpenRight]?.mean
+        func value(_ number: Double?) -> String { number.map { String(format: "%.4f", $0) } ?? "計測できず" }
+        func delta(_ current: Double?, _ baseline: Double?) -> String {
+            guard let baseline else { return "基準なし" }
+            guard let current else { return "計測できず" }
+            return String(format: "%+.4f", current - baseline)
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                GridRow {
+                    Text("").gridCellUnsizedAxes(.horizontal)
+                    Text("普段"); Text("今"); Text("差")
+                }
+                GridRow {
+                    Text("左").fontWeight(.semibold)
+                    Text(value(leftBaseline)); Text(value(model.eyeOpenLeftNow))
+                    Text(delta(model.eyeOpenLeftNow, leftBaseline))
+                }
+                GridRow {
+                    Text("右").fontWeight(.semibold)
+                    Text(value(rightBaseline)); Text(value(model.eyeOpenRightNow))
+                    Text(delta(model.eyeOpenRightNow, rightBaseline))
+                }
+            }
+            .font(.caption.monospacedDigit())
+            HStack(spacing: 12) {
+                Text("モデル閉じスコア（0〜1）").font(.caption)
+                Spacer()
+                Text("左 \(value(model.eyeBlinkLeftNow))　右 \(value(model.eyeBlinkRightNow))")
+                    .font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(.secondary)
+            Text("開き＝上下のまぶたの間隔 ÷ 左右の目尻間距離。閉じスコアはMediaPipeの値です。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 

@@ -15,10 +15,12 @@ python3 receiver/server.py
 受信状況は10秒ごとに種類・デバイス別に表示します。
 
 ```text
-[status] up=10s | audio[xiao-01] received=10 seq_missing=0 seq_resets=0 | frame[xiao-01] received=10 seq_missing=0 seq_resets=0
+[status] up=10s | audio[xiao-01] received=10 seq_missing=0 seq_resets=0 seq=0..9 capture_to_mac_ms=4 | frame[xiao-01] received=50 seq_missing=0 seq_resets=0 seq=0..49 capture_to_mac_ms=5
 ```
 
-`seq_missing` は、同一デバイス・同一種類で受け取った番号の欠番数です。最初に受け取った番号が0より大きい場合は0からの欠番として数え、以後の番号の飛びも加算します。XIAO再起動による0への戻りは欠番にせず `seq_resets` として表示します。画像・音声の本文は検証後に破棄し、ファイルには保存しません。
+`seq_missing` は、同一デバイス・同一種類で受け取った番号の欠番数です。最初に受け取った番号が0より大きい場合は0からの欠番として数え、以後の番号の飛びも加算します。XIAO再起動による0への戻りは欠番にせず `seq_resets` として表示します。JPEG・PCM本文はiPhoneの解析用に直近30件ずつだけメモリ上の輪に保持し、ファイルには保存しません。Mac受信器とiPhoneが同じWi-Fi上にあるとき、iPhoneは `GET /v0/stream?frame_after=0&audio_after=0` をポーリングします。受信器を終了すると輪の内容も消えます。
+
+`seq=first..last` と `received` は受信器起動後の連番範囲と累計件数、`capture_to_mac_ms` は最後に受け取ったコマの撮影時刻からMac受信までの時間です。
 
 終了はサーバーを動かしているターミナルで `Ctrl-C` です。
 
@@ -50,5 +52,11 @@ curl -i -X POST --data-binary @/path/to/test.jpg \
   -H "X-Captured-Ms: $(date +%s)000" \
   http://127.0.0.1:8080/v0/frame
 ```
+
+## iPhoneの既存解析へ渡す
+
+Ability Camの「設定」→「XIAO（試作入力）」で「Mac経由のXIAO入力を使う」をオンにし、MacのWi-Fi IPアドレスを入力します。次の観察からMac受信器の最新データを受け取り、JPEGを既存のMediaPipe Face Landmarkerへ、PCMを既存のRMS・声の高さ・音声時系列・話者特徴量処理へ渡します。Mac側では生データを最大30件ずつだけメモリに保持します。iPhoneは通常カメラとマイクを同時に使いません。XIAO受信データ自体はJSONLへ保存せず、既存形式の解析数値だけが観察ログに残ります。
+
+動作を試すときは、XIAOを外したままMac受信器を起動し、別ターミナルから前記のJPEG/PCM例を送ります。iPhoneの観察画面にXIAOの映像プレビュー、顔模型、音量・声の値が更新されることを確認できます。
 
 有効な要求は `200`、パス違いは `404`、必須ヘッダー・形式・画像寸法（640×480）・音声サイズ（32,000バイト）が仕様に合わない要求は `400` です。frame/audioの `X-Seq` は種類ごとに追跡するため、例のように両方 `0` で送れます。

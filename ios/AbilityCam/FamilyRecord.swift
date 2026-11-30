@@ -462,9 +462,43 @@ struct FamilyVoiceTranscription: Codable, Equatable {
     }
 }
 
+/// 認識したそのままの文（originalText）を残すか。初めはオフ（設定の「確かめる用の設定」の「認識の原文を残す（検証用）」）。
+/// オフのあいだは、家族が確認・修正した文（prompt・savedText）と入力の情報（時刻・方法・言語・OS の版）だけを残す
+enum FamilyTranscriptPolicy {
+    static let keepOriginalKey = "familyNoteKeepRecognitionOriginal"
+    static var keepOriginal: Bool { UserDefaults.standard.bool(forKey: keepOriginalKey) }
+}
+
+extension FamilyVoiceTranscription {
+    /// 残す形にする。keepOriginal でなければ originalText を外す。ただし existing（すでに保存した同じ記録）にある入力の
+    /// originalText は保存されたままにする（すでに保存した記録は書き換えない）
+    func forStorage(keepOriginal: Bool, existing: FamilyVoiceTranscription? = nil) -> FamilyVoiceTranscription {
+        guard !keepOriginal else { return self }
+        var copy = self
+        for index in copy.sessions.indices {
+            let stored = existing?.sessions.first { $0.id == copy.sessions[index].id }
+            copy.sessions[index].originalText = stored?.originalText
+        }
+        return copy
+    }
+}
+
+extension FamilyRecord {
+    func forStorage(keepOriginal: Bool, existing: FamilyRecord? = nil) -> FamilyRecord {
+        guard !keepOriginal, let voice = voiceTranscription else { return self }
+        var copy = self
+        copy.voiceTranscription = voice.forStorage(keepOriginal: false, existing: existing?.voiceTranscription)
+        return copy
+    }
+}
+
 enum FamilyVoiceTranscriptText {
     static func replacingLatestPartial(previousText: String, latestPartial: String) -> String {
-        [previousText, latestPartial].filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !previousText.isEmpty else { return latestPartial }
+        guard !latestPartial.isEmpty else { return previousText }
+        if latestPartial.hasPrefix(previousText) { return latestPartial }
+        if previousText.hasPrefix(latestPartial) { return previousText }
+        return previousText + "\n" + latestPartial
     }
 }
 
@@ -491,12 +525,14 @@ enum FamilyNoteDraftStore {
         return drafts
     }
 
-    static func save(_ record: FamilyRecord, for source: URL, at storageURL: URL? = nil) throws {
+    static func save(_ record: FamilyRecord, for source: URL, at storageURL: URL? = nil,
+                     keepRecognitionOriginal: Bool = FamilyTranscriptPolicy.keepOriginal) throws {
         lock.lock(); defer { lock.unlock() }
         let url = storageURL ?? fileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var drafts = (try? JSONDecoder().decode([FamilyNoteDraftEnvelope].self, from: Data(contentsOf: url))) ?? []
-        let envelope = FamilyNoteDraftEnvelope(sourceFile: source.lastPathComponent, record: record)
+        let envelope = FamilyNoteDraftEnvelope(sourceFile: source.lastPathComponent,
+                                               record: record.forStorage(keepOriginal: keepRecognitionOriginal))
         if let index = drafts.firstIndex(where: { $0.id == record.id }) { drafts[index] = envelope }
         else { drafts.append(envelope) }
         try JSONEncoder().encode(drafts).write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
@@ -556,12 +592,15 @@ enum FamilyRecordFile {
         }
     }
 
-    static func save(_ input: FamilyRecord, for source: URL) throws {
+    static func save(_ input: FamilyRecord, for source: URL,
+                     keepRecognitionOriginal: Bool = FamilyTranscriptPolicy.keepOriginal) throws {
         accessLock.lock(); defer { accessLock.unlock() }
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         var records = try load(for: source)
-        var record = input
+        // 認識の原文は、設定がオンのときだけ残す（すでに保存した入力の分はそのまま。ほかの行は書き換えない）
+        var record = input.forStorage(keepOriginal: keepRecognitionOriginal,
+                                      existing: records.first(where: { $0.id == input.id }))
         if let i = records.firstIndex(where: { $0.id == record.id }) {
             let old = records[i]
             let contentChanged = old.revision(changedAtMs: nil) != record.revision(changedAtMs: nil)
@@ -615,7 +654,8 @@ enum FamilyRecordFile {
     private static func write(_ records: [FamilyRecord], for source: URL) throws {
         let encoder = JSONEncoder()
         let data = try records.map { try encoder.encode($0) + Data([10]) }.reduce(into: Data()) { $0.append($1) }
-        try data.write(to: url(for: source), options: .atomic)
+        // 下書き（FamilyNoteDraftStore）と同じ保護：端末のロック中は、開いていなければ読めない
+        try data.write(to: url(for: source), options: [.atomic, .completeFileProtectionUnlessOpen])
     }
 }
 

@@ -10,6 +10,7 @@ enum Metric: String, CaseIterable {
     case orbit, noseLip = "nose_lip", mouthTense = "mouth_tense", cheekRaise = "cheek_raise"
     // 顔の点（478点）から求める距離（v1.15〜、FaceGeometry）。blendshape がほとんど動かない顔のため
     case browEyeGap = "brow_eye_gap", browInnerGap = "brow_inner_gap", eyeOpen = "eye_open", mouthCorner = "mouth_corner"
+    case eyeOpenLeft = "eye_open_left", eyeOpenRight = "eye_open_right"
     // 眉の点の距離の候補（v1.18〜。試すモードの結果で選ぶ。co_change には入れない）
     case browInnerEye = "brow_inner_eye", browInnerGap2 = "brow_inner_gap2"
 
@@ -18,15 +19,17 @@ enum Metric: String, CaseIterable {
     /// 表情のまとまり（v1.12〜、記録とレポート・データのタブだけ）
     static let groups: [Metric] = [.orbit, .noseLip, .mouthTense, .cheekRaise]
     /// 顔の点から求める距離（v1.15〜。記録とレポート・データのタブだけ）
-    static let geometry: [Metric] = [.browEyeGap, .browInnerGap, .eyeOpen, .mouthCorner, .browInnerEye, .browInnerGap2]
+    static let geometry: [Metric] = [.browEyeGap, .browInnerGap, .eyeOpen, .eyeOpenLeft, .eyeOpenRight,
+                                     .mouthCorner, .browInnerEye, .browInnerGap2]
+    static let sideEyeOpenings: [Metric] = [.eyeOpenLeft, .eyeOpenRight]
     var isGeometry: Bool { Self.geometry.contains(self) }
     /// 目の指標（v1.16〜：顔の向きが普段とずれたコマでは比べない）
-    var isEyeMetric: Bool { self == .eyeSquint || self == .orbit || self == .eyeOpen }
+    var isEyeMetric: Bool { self == .eyeSquint || self == .orbit || self == .eyeOpen || Self.sideEyeOpenings.contains(self) }
     var isMain: Bool { Self.main.contains(self) }
 
     var isFace: Bool { self != .rmsDb && self != .f0Hz }
     /// まばたきのコマと前後 0.2秒を使わない（目を細める・目のまわりは、まばたきで動くため）
-    var blinkMasked: Bool { self == .eyeSquint || self == .orbit || self == .eyeOpen }   // 目の開き（v1.15〜）も
+    var blinkMasked: Bool { self == .eyeSquint || self == .orbit || self == .eyeOpen || Self.sideEyeOpenings.contains(self) }   // 目の開き（v1.15〜）も
 
     /// 表情の値（左右の平均）。bs：表情の数値 52種。目のまわり・鼻と上唇・口の緊張は、左右それぞれで大きい方をとってから平均する（v1.12〜）
     static func faceValues(_ bs: (String) -> Double) -> [Metric: Double] {
@@ -62,6 +65,8 @@ enum Metric: String, CaseIterable {
         case .browEyeGap: "眉と目の間（点）"
         case .browInnerGap: "眉頭の間（点）"
         case .eyeOpen: "目の開き（点）"
+        case .eyeOpenLeft: "左目の開き（点）"
+        case .eyeOpenRight: "右目の開き（点）"
         case .mouthCorner: "口角の高さ（点）"
         case .browInnerEye: "眉頭と目頭の間（点）"
         case .browInnerGap2: "眉頭の間2（点）"
@@ -85,7 +90,7 @@ enum Metric: String, CaseIterable {
         // v1.15〜（顔の点の距離。データのタブだけ）
         case .browEyeGap: Color(red: 0xC2 / 255, green: 0x8A / 255, blue: 0x2E / 255)   // 黄土（眉の仲間）
         case .browInnerGap: Color(red: 0x9E / 255, green: 0x74 / 255, blue: 0x2A / 255)  // 濃い黄土
-        case .eyeOpen: Color(red: 0x6D / 255, green: 0x5A / 255, blue: 0x9E / 255)       // 菫（目の仲間）
+        case .eyeOpen, .eyeOpenLeft, .eyeOpenRight: Color(red: 0x6D / 255, green: 0x5A / 255, blue: 0x9E / 255)       // 菫（目の仲間）
         case .mouthCorner: Color(red: 0x3E / 255, green: 0x92 / 255, blue: 0xB8 / 255)   // 青緑寄りの空色（口角の仲間）
         // v1.18〜（眉の点の距離の候補）
         case .browInnerEye: Color(red: 0xB5 / 255, green: 0x7F / 255, blue: 0x4A / 255)  // 黄土寄りの茶（眉の仲間）
@@ -99,7 +104,7 @@ enum Metric: String, CaseIterable {
         switch self {
         case .rmsDb: 6       // dB（2026-10-27 に 2 → 6：静かな部屋の小さな物音で違いにならないように）
         case .f0Hz: 10       // Hz
-        case .browEyeGap, .browInnerGap, .eyeOpen, .mouthCorner, .browInnerEye, .browInnerGap2: 0.01   // 目尻の間の距離に対する割合（v1.15〜、仮の値）
+        case .browEyeGap, .browInnerGap, .eyeOpen, .eyeOpenLeft, .eyeOpenRight, .mouthCorner, .browInnerEye, .browInnerGap2: 0.01   // 目尻の間の距離に対する割合（v1.15〜、仮の値）
         default: 0.03        // 表情の数値（0〜1）
         }
     }
@@ -118,7 +123,7 @@ enum Metric: String, CaseIterable {
         switch self {
         case .rmsDb: String(format: "%.0f dB", v)
         case .f0Hz: String(format: "%.0f Hz", v)
-        case .browEyeGap, .browInnerGap, .eyeOpen, .mouthCorner, .browInnerEye, .browInnerGap2: String(format: "%.3f", v)
+        case .browEyeGap, .browInnerGap, .eyeOpen, .eyeOpenLeft, .eyeOpenRight, .mouthCorner, .browInnerEye, .browInnerGap2: String(format: "%.3f", v)
         default: String(format: "%.2f", v)
         }
     }
@@ -128,7 +133,7 @@ enum Metric: String, CaseIterable {
         switch self {
         case .rmsDb: -120...0
         case .f0Hz: 0...2000
-        case .browEyeGap, .browInnerGap, .eyeOpen, .mouthCorner, .browInnerEye, .browInnerGap2: -1...2
+        case .browEyeGap, .browInnerGap, .eyeOpen, .eyeOpenLeft, .eyeOpenRight, .mouthCorner, .browInnerEye, .browInnerGap2: -1...2
         default: 0...1
         }
     }
@@ -152,7 +157,8 @@ enum FaceGeometry {
 
     /// p：点の番号 → 画像の中の位置（ピクセル。x と y の縮尺をそろえる）。返り値：brow_eye_gap・brow_inner_gap・eye_open・mouth_corner
     /// （v1.18〜：点 55・285・133・362 があれば brow_inner_eye・brow_inner_gap2 も）
-    static func values(yaw: Double?, _ p: (Int) -> (x: Double, y: Double)?) -> [String: Double]? {
+    static func values(yaw: Double?, analysisMirrored: Bool = false,
+                       _ p: (Int) -> (x: Double, y: Double)?) -> [String: Double]? {
         guard let yaw, abs(yaw) <= maxYaw,
               let e1 = p(eyeOuter.0), let e2 = p(eyeOuter.1), let top = p(forehead), let bottom = p(chin) else { return nil }
         let scale = hypot(e2.x - e1.x, e2.y - e1.y)
@@ -165,6 +171,10 @@ enum FaceGeometry {
               let l1 = p(lowerLid.0), let l2 = p(lowerLid.1), let i1 = p(browInner.0), let i2 = p(browInner.1),
               let m1 = p(mouthCenter.0), let m2 = p(mouthCenter.1), let c1 = p(mouthCorners.0), let c2 = p(mouthCorners.1) else { return nil }
         let center = ((m1.x + m2.x) / 2, (m1.y + m2.y) / 2), corners = ((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)
+        // MediaPipe's 159/145 pair is the image-right eye and 386/374 the image-left eye.
+        // On mirrored input, swap the pairs so left/right remain from the person's perspective.
+        let leftOpening = analysisMirrored ? along(u1, l1) : along(u2, l2)
+        let rightOpening = analysisMirrored ? along(u2, l2) : along(u1, l1)
         let r4 = { (x: Double) in (x * 10000).rounded() / 10000 }
         var extra: [String: Double] = [:]
         if let j1 = p(browInner2.0), let j2 = p(browInner2.1), let k1 = p(innerCanthus.0), let k2 = p(innerCanthus.1) {
@@ -174,6 +184,7 @@ enum FaceGeometry {
         return extra.merging(["brow_eye_gap": r4((along(b1, u1) + along(b2, u2)) / 2),     // 眉から上まぶたへ下向きに（眉が下がると小さい）
                 "brow_inner_gap": r4(dist(i1, i2)),                            // 眉頭の間（寄せると小さい）
                 "eye_open": r4((along(u1, l1) + along(u2, l2)) / 2),           // 上まぶたから下まぶたへ（閉じると小さい）
+                "eye_open_left": r4(leftOpening), "eye_open_right": r4(rightOpening),
                 "mouth_corner": r4(along((corners.0, corners.1), (center.0, center.1)))]) { a, _ in a }   // 口角から口の中央へ下向きに（口角が上がると大きい）
     }
 }

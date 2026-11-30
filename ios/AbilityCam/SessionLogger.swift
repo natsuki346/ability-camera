@@ -26,14 +26,34 @@ struct FrameRecord: Encodable {
     var voiceCorrOther: Double?   // もう1つの顔の相関（2つ映っているとき）
     var voiceMatch: String?       // どの顔の口と声のタイミングが合っていたか：self / other / none（判定は本人として選んだ顔で）
     var otherJawOpen: Double?     // もう1つの顔の jawOpen（2つ映っているとき。声が出ていなくても書く）
-    var geo: [String: Double]?    // 顔の点から求めた距離（v1.15〜：brow_eye_gap・brow_inner_gap・eye_open・mouth_corner。|yaw| > 25° のコマは書かない）
+    var geo: [String: Double]?    // 顔の点から求めた距離。eye_open_left/right も記録（|yaw| > 25° のコマは書かない）
     var geoPts: [[Float]]?        // それに使った点（FaceGeometry.indices の順、[x, y]。高さを 1 とした単位）
+    var xiaoDeviceId: String? = nil
+    var xiaoSeq: Int? = nil
+    var xiaoCapturedMs: Int64? = nil
+    var xiaoMacReceivedMs: Int64? = nil
+    var xiaoPhoneReceivedMs: Int64? = nil
+    var xiaoAnalysisStartedMs: Int64? = nil
+    var xiaoAnalysisCompletedMs: Int64? = nil
+    var xiaoFetchToAnalysisMs: Int? = nil
+    var xiaoSavedMs: Int64? = nil
+    // XIAO の音声との対応（v0）：audio_match = ok / audio_gap / audio_late / no_audio。
+    // audio_t_ms（区間の始まり）・audio_dt_ms（xiao_captured_ms − 区間の始まり）は ok のときだけ
+    var audioMatch: String? = nil
+    var audioTMs: Int64? = nil
+    var audioDtMs: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case type, tMs = "t_ms", face, bs, pts, rmsDb = "rms_db", f0Hz = "f0_hz", audioAvailable = "audio_available", procMs = "proc_ms", latMs = "lat_ms"
         case yawDeg = "yaw_deg", pitchDeg = "pitch_deg", rollDeg = "roll_deg", faceCx = "face_cx", faceCy = "face_cy", faceW = "face_w"
         case voiceSelf = "voice_self", voiceSelfReason = "voice_self_reason", voiceCorr = "voice_corr", voiceCorrOther = "voice_corr_other"
         case voiceMatch = "voice_match", otherJawOpen = "other_jaw_open", geo, geoPts = "geo_pts"
+        case xiaoDeviceId = "xiao_device_id", xiaoSeq = "xiao_seq", xiaoCapturedMs = "xiao_captured_ms"
+        case xiaoMacReceivedMs = "xiao_mac_received_ms", xiaoPhoneReceivedMs = "xiao_phone_received_ms"
+        case xiaoAnalysisStartedMs = "xiao_analysis_started_ms", xiaoAnalysisCompletedMs = "xiao_analysis_completed_ms"
+        case xiaoFetchToAnalysisMs = "xiao_fetch_to_analysis_ms"
+        case xiaoSavedMs = "xiao_saved_ms"
+        case audioMatch = "audio_match", audioTMs = "audio_t_ms", audioDtMs = "audio_dt_ms"
     }
 }
 
@@ -253,6 +273,7 @@ final class SessionLogger {
     private var uncertainManualIDs: Set<String> = []
     private var audioRows = 0
     private var speakerRows = 0
+    private var xiaoSavedFrames = 0
 
     func start(camera: CameraLens, personId: String?, mirrored: Bool = false, extra: [String: Any] = [:]) throws {
         let f = DateFormatter()
@@ -289,6 +310,7 @@ final class SessionLogger {
             // 顔の向きの左右（v1.7.1〜は 2：本人から見た右・左が +。無い記録は 1：映像で見て右が +。読むときに左右を入れ替える）
             "direction_version": FaceDirection.version,
             "f0_version": PitchCriteria.version,
+            "xiao_frame_trace": "xiao_device_id/xiao_seq join XIAO→Mac→iPhone; *_ms are epoch milliseconds and xiao_saved_ms is the JSONL write time",
             "f0_floor_db": Double(PitchCriteria.floorDb),
             "f0_range_hz": [Double(PitchCriteria.minHz), Double(PitchCriteria.maxHz)],
             "f0_clarity_min": Double(PitchCriteria.clarityMin),
@@ -304,16 +326,43 @@ final class SessionLogger {
             self.lastFrameMs = nil
             self.stats = SessionStats()
             self.audioRows = 0; self.speakerRows = 0
+            self.xiaoSavedFrames = 0
             self.handle?.write(data + Data("\n".utf8))
         }
     }
 
     func write<T: Encodable>(_ record: T) {
         queue.async {
-            guard let h = self.handle, let d = try? self.encoder.encode(record) else { return }
-            h.write(d + Data("\n".utf8))
-            self.count(record)
+            guard let h = self.handle else { return }
+            if let frame = record as? FrameRecord {
+                if let seq = frame.xiaoSeq {
+                    self.writeXiaoFrame(frame, seq: seq, to: h)
+                    return
+                }
+                self.writeEncoded(frame, to: h)
+                return
+            }
+            self.writeEncoded(record, to: h)
         }
+    }
+
+    private func writeXiaoFrame(_ input: FrameRecord, seq: Int, to handle: FileHandle) {
+        var frame = input
+        // Timestamp immediately before the synchronous file write, not when the record
+        // was submitted to the logger queue or when analysis completed.
+        let savedMs = Int64(Date().timeIntervalSince1970 * 1000)
+        frame.xiaoSavedMs = savedMs
+        guard let data = try? encoder.encode(frame) else { return }
+        handle.write(data + Data("\n".utf8))
+        xiaoSavedFrames += 1
+        print("[xiao-frame] stage=saved seq=\(seq) captured_ms=\(frame.xiaoCapturedMs ?? frame.tMs) saved_ms=\(savedMs) saved_n=\(xiaoSavedFrames)")
+        count(frame)
+    }
+
+    private func writeEncoded<T: Encodable>(_ record: T, to handle: FileHandle) {
+        guard let data = try? encoder.encode(record) else { return }
+        handle.write(data + Data("\n".utf8))
+        count(record)
     }
 
     private func count<T>(_ record: T) {
@@ -445,6 +494,9 @@ final class SessionLogger {
             guard let h = handle, let name = fileName else { return nil }
             try? h.close()
             handle = nil
+            if xiaoSavedFrames > 0 {
+                print("[xiao-trial] stage=saved_total file=\(name) saved_n=\(xiaoSavedFrames)")
+            }
             if startedMs != .max, let lastFrameMs {
                 closedFrameEnds[String(startedMs)] = lastFrameMs
                 if closedFrameEnds.count > 32 {
@@ -457,6 +509,7 @@ final class SessionLogger {
             startedMs = .max
             stats = SessionStats()
             audioRows = 0; speakerRows = 0
+            xiaoSavedFrames = 0
             return result
         }
     }
@@ -465,9 +518,12 @@ final class SessionLogger {
     func write<T: Encodable>(_ record: T, notBefore tMs: Int64) {
         queue.async {
             guard tMs >= self.startedMs else { return }
-            guard let h = self.handle, let d = try? self.encoder.encode(record) else { return }
-            h.write(d + Data("\n".utf8))
-            self.count(record)
+            guard let h = self.handle else { return }
+            if let frame = record as? FrameRecord, let seq = frame.xiaoSeq {
+                self.writeXiaoFrame(frame, seq: seq, to: h)
+            } else {
+                self.writeEncoded(record, to: h)
+            }
         }
     }
 

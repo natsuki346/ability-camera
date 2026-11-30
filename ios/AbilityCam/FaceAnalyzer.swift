@@ -1,9 +1,11 @@
 import AVFoundation
 import QuartzCore
+import UIKit
 import MediaPipeTasksVision
 
 /// MediaPipe Face Landmarker（背面カメラでも52種の表情の数値が取れる）
-final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
+/// Mutable model and submitted-frame state are guarded by `lock`; callbacks are installed before input starts.
+final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate, @unchecked Sendable {
     enum AnalyzerError: LocalizedError {
         case modelMissing
         var errorDescription: String? { "表情解析モデル（face_landmarker.task）がありません。ios/setup.sh を実行してください" }
@@ -29,8 +31,21 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
         let faceCount: Int          // 映っていた顔の数（numFaces まで）
         let box: Box?               // 本人として使った顔の枠
         var otherJaw: Double? = nil // もう1つの顔の jawOpen（2つ映っているとき、v1.9〜。口と声のタイミングを顔ごとに見るため）
-        var geo: [String: Double]? = nil   // 顔の点から求めた距離（v1.15〜、FaceGeometry。|yaw| > 25° のコマは nil）
+        var geo: [String: Double]? = nil   // 顔の点から求めた距離（v1.15〜。左右別 eye_open_left/right を含む。|yaw| > 25° のコマは nil）
         var geoPts: [[Float]]? = nil       // それに使った点 [x, y]（高さを 1 とした単位。x は幅÷高さ倍。v1.15〜、あとから確かめるため）
+        var xiaoTrace: SourceTrace? = nil
+        var analysisStartedMs: Int64? = nil
+        var analysisCompletedMs: Int64? = nil
+        var fetchToAnalysisMs: Int? = nil
+    }
+
+    struct SourceTrace: Sendable {
+        let deviceID: String
+        let seq: Int
+        let capturedMs: Int64
+        let macReceivedMs: Int64?
+        let phoneReceivedMs: Int64
+        let phoneReceivedUptimeMs: Double
     }
 
     /// 鼻先・額・あご・両目尻・両口角（追跡の安定性を後で確かめる用）
@@ -49,6 +64,8 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
         let imageSize: CGSize
         let preferred: (box: Box, sd: Box)?
         let mirrored: Bool
+        let sourceTrace: SourceTrace?
+        let analysisStartedMs: Int64
     }
     private var submittedFrames: [Int: SubmittedFrame] = [:]
     private var lastTs = -1
@@ -122,29 +139,115 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
         lock.lock(); landmarker = lm; lock.unlock()
     }
 
-    func process(_ sampleBuffer: CMSampleBuffer, analysisMirrored: Bool) {
-        let ms = Int(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) * 1000)
+    private struct ScanDiagnostics {
+        let cameraStart: Int
+        var inputs = 0, calls = 0, successes = 0, errors = 0, faces = 0
+        var firstError: String?
+    }
+    private var scanDiagnostics: ScanDiagnostics?
+
+    func beginScanDiagnostics(cameraCount: Int) {
+        lock.lock(); defer { lock.unlock() }
+        scanDiagnostics = ScanDiagnostics(cameraStart: cameraCount)
+    }
+
+    func endScanDiagnostics(cameraCount: Int) {
         lock.lock()
-        guard let landmarker else { notSubmitted += 1; lock.unlock(); return }   // 探す顔の数を変えて作り直している間
-        guard ms > lastTs else { notSubmitted += 1; lock.unlock(); return }   // 時刻は必ず増えていく必要がある
+        let stats = scanDiagnostics, initialized = landmarker != nil
+        scanDiagnostics = nil
+        lock.unlock()
+        guard let s = stats else { return }
+        print("[face-registration] camera_frames_received=\(cameraCount - s.cameraStart) frames_submitted_to_analyzer=\(s.inputs) analyzer_initialized=\(initialized) analyzer_invocations=\(s.calls) analyzer_success=\(s.successes) analyzer_errors=\(s.errors) face_detected_count=\(s.faces) first_error_category=\(s.firstError ?? "none")")
+    }
+
+    // Caller holds lock. Only fixed categories enter the scan summary.
+    private func scanError(_ category: String) {
+        scanDiagnostics?.errors += 1
+        if scanDiagnostics?.firstError == nil { scanDiagnostics?.firstError = category }
+    }
+
+    func process(_ sampleBuffer: CMSampleBuffer, analysisMirrored: Bool) {
+        lock.lock(); scanDiagnostics?.inputs += 1; lock.unlock()
+        let ms = Int(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) * 1000)
+        let size: CGSize
+        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            size = CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+        } else { size = imageSize }
+        do {
+            let image = try MPImage(sampleBuffer: sampleBuffer, orientation: .up)
+            submit(image, timestampMs: ms, size: size, mirrored: analysisMirrored)
+        } catch { lock.lock(); scanError("image_conversion"); lock.unlock(); noteNotSubmitted() }
+    }
+
+    /// Keep the JPEG's pixel orientation. The v0 wire format carries no rotation metadata and
+    /// the firmware sends the camera sensor's native 640x480 pixels.
+    func processJPEG(_ data: Data, timestampMs: Int, analysisMirrored: Bool = false,
+                     sourceTrace: SourceTrace? = nil) {
+        guard let source = UIImage(data: data) else {
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=jpeg_decode ok=0 bytes=\(data.count)") }
+            noteNotSubmitted(); return
+        }
+        guard let cgImage = source.cgImage else {
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=cgimage_create ok=0 bytes=\(data.count) image_orientation=\(source.imageOrientation.rawValue)") }
+            noteNotSubmitted(); return
+        }
+        if let sourceTrace {
+            print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=jpeg_decode ok=1 bytes=\(data.count) width=\(cgImage.width) height=\(cgImage.height) image_orientation=\(source.imageOrientation.rawValue) mp_orientation=up")
+        }
+        do {
+            let image = try MPImage(uiImage: source, orientation: .up)
+            submit(image, timestampMs: timestampMs,
+                   size: CGSize(width: cgImage.width, height: cgImage.height), mirrored: analysisMirrored,
+                   sourceTrace: sourceTrace)
+        } catch {
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=mpimage_create ok=0 error_type=\(String(describing: type(of: error)))") }
+            noteNotSubmitted()
+        }
+    }
+
+    private func submit(_ image: MPImage, timestampMs ms: Int, size: CGSize, mirrored: Bool,
+                        sourceTrace: SourceTrace? = nil) {
+        lock.lock()
+        guard let landmarker else {
+            scanError("model_unavailable")
+            notSubmitted += 1; lock.unlock()
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=mediapipe_submit ok=0 reason=model_unavailable") }
+            return
+        }   // 探す顔の数を変えて作り直している間
+        guard ms > lastTs else {
+            scanError("timestamp_order")
+            notSubmitted += 1; lock.unlock()
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=mediapipe_submit ok=0 reason=timestamp_not_increasing") }
+            return
+        }   // 時刻は必ず増えていく必要がある
+        scanDiagnostics?.calls += 1
         lastTs = ms
         submitted += 1
-        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            imageSize = CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
-        }
+        imageSize = size
         let size = imageSize
+        let analysisStartedMs = Int64(Date().timeIntervalSince1970 * 1000)
         submittedFrames[ms] = SubmittedFrame(submittedAt: CACurrentMediaTime(), imageSize: size,
-                                              preferred: preferred, mirrored: analysisMirrored)
+                                              preferred: preferred, mirrored: mirrored,
+                                              sourceTrace: sourceTrace, analysisStartedMs: analysisStartedMs)
         submittedFrames = submittedFrames.filter { $0.key > ms - 3000 }      // 返ってこなかったコマの分を掃除
         lock.unlock()
         onImageSize?(size)
 
         do {
-            let image = try MPImage(sampleBuffer: sampleBuffer, orientation: .up)
             try landmarker.detectAsync(image: image, timestampInMilliseconds: ms)
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=mediapipe_submit ok=1 width=\(Int(size.width)) height=\(Int(size.height)) orientation=up") }
         } catch {
-            lock.lock(); submittedFrames[ms] = nil; submitted -= 1; notSubmitted += 1; lock.unlock()
+            if let sourceTrace { print("[xiao-face-diag] device=\(sourceTrace.deviceID) seq=\(sourceTrace.seq) stage=mediapipe_submit ok=0 error_type=\(String(describing: type(of: error)))") }
+            reject(ms)
         }
+    }
+
+    private func reject(_ ms: Int) {
+        lock.lock(); scanError("detect_async"); submittedFrames[ms] = nil; submitted -= 1; notSubmitted += 1; lock.unlock()
+    }
+
+    private func noteNotSubmitted() {
+        lock.lock(); notSubmitted += 1; lock.unlock()
     }
 
     /// 本人として選ばなかった顔（いちばん大きいもの）の jawOpen（0.001 に丸める）。jawOpen は左右が無いので鏡でも同じ
@@ -180,7 +283,13 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
         returned += 1
         guard let submitted, timestampInMilliseconds >= minimumAcceptedCaptureMs else {
             lock.unlock()
+            print("[xiao-face-diag] stage=mediapipe_result seq=unknown timestamp_ms=\(timestampInMilliseconds) result=\(result == nil ? "none" : "present") faces=\(result?.faceLandmarks.count ?? 0) error=\(error == nil ? "none" : String(describing: type(of: error!))) context=expired")
             return   // the per-frame transform context expired; never reinterpret with current camera settings
+        }
+        if error != nil || result == nil { scanError("callback") }
+        else {
+            scanDiagnostics?.successes += 1
+            if result?.faceLandmarks.contains(where: { !$0.isEmpty }) == true { scanDiagnostics?.faces += 1 }
         }
         let size = submitted.imageSize
         let pref = submitted.preferred
@@ -189,6 +298,9 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
 
         // 顔が2つ映ったら、普段の位置・大きさに近いほうを本人として使う（普段がまだ無ければ大きいほう）
         let faces = result?.faceLandmarks ?? []
+        if let trace = submitted.sourceTrace {
+            print("[xiao-face-diag] device=\(trace.deviceID) seq=\(trace.seq) stage=mediapipe_result result=\(result == nil ? "none" : "present") faces=\(faces.filter { !$0.isEmpty }.count) error=\(error == nil ? "none" : String(describing: type(of: error!))) width=\(Int(size.width)) height=\(Int(size.height))")
+        }
         let boxes: [Box?] = faces.map { lms in
             guard !lms.isEmpty else { return nil }
             let xs = lms.map { Double($0.x) }, ys = lms.map { Double($0.y) }
@@ -238,8 +350,12 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             }
             // 顔の点の距離（v1.15〜）：x と y の縮尺をそろえる（高さを 1 に）。左右で平均するので鏡でも同じ値
             let ar = size.height > 0 ? Double(size.width / size.height) : 1
-            let pt = { (i: Int) -> (x: Double, y: Double)? in i < lms.count ? (Double(lms[i].x) * ar, Double(lms[i].y)) : nil }
-            geo = FaceGeometry.values(yaw: pose?.yaw, pt)
+            let pt = { (i: Int) -> (x: Double, y: Double)? in
+                guard i < lms.count else { return nil }
+                let x = mir ? 1 - Double(lms[i].x) : Double(lms[i].x)
+                return (x * ar, Double(lms[i].y))
+            }
+            geo = FaceGeometry.values(yaw: pose?.yaw, analysisMirrored: mir, pt)
             if geo != nil {
                 geoPts = FaceGeometry.indices.compactMap { i in pt(i).map { [Float(($0.x * 10000).rounded() / 10000), Float(($0.y * 10000).rounded() / 10000)] } }
             }
@@ -257,7 +373,10 @@ final class FaceAnalyzer: NSObject, FaceLandmarkerLiveStreamDelegate {
             faceCount: boxes.compactMap { $0 }.count,
             box: boxes.indices.contains(pick) ? boxes[pick] : nil,
             otherJaw: Self.otherJaw(result?.faceBlendshapes ?? [], boxes: boxes, pick: pick),
-            geo: geo, geoPts: geoPts
+            geo: geo, geoPts: geoPts, xiaoTrace: submitted.sourceTrace,
+            analysisStartedMs: submitted.analysisStartedMs,
+            analysisCompletedMs: Int64(Date().timeIntervalSince1970 * 1000),
+            fetchToAnalysisMs: submitted.sourceTrace.map { Int((now * 1000 - $0.phoneReceivedUptimeMs).rounded()) }
         ))
     }
 }

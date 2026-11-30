@@ -7,3 +7,7 @@
 #define RECEIVER_HOST "192.168.1.10"   // 受信側の IP
 #define RECEIVER_PORT 8080
 #define DEVICE_ID "xiao-01"
+
+// Direct mode: define both in secrets.h. Use a random key of 32+ ASCII characters.
+// #define XIAO_IPHONE_HOST "192.168.1.20"
+// #define XIAO_IPHONE_KEY "..."

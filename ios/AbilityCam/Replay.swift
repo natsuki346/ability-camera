@@ -40,9 +40,10 @@ struct CamObservation: Identifiable {
         if let f0Hz { parts.append("高さ \(Int(f0Hz.rounded())) Hz") }
         if audioAvailable == false { parts.append("音声取得なし・中断") }
         else if rmsDB == nil && f0Hz == nil { parts.append(audioAvailable == true ? "音声数値なし（音声活動なしとは判断できません）" : "音声の取得状態不明（発声なしとは判断できません）") }
-        if voiceSelf == true { parts.append("本人の声候補（既存判定）") }
-        else if voiceSelf == false { parts.append("本人ではない候補（既存判定）") }
-        else if rmsDB != nil || f0Hz != nil { parts.append("話者不明") }
+        // 声の高さと口の動きで数えた本人の声（voice_self）。だれの声かを決めたようには書かない（wording-guide）
+        if voiceSelf == true { parts.append("声：本人の声として数えた（声の高さと口の動き）") }
+        else if voiceSelf == false { parts.append("声：本人以外の声として数えた（声の高さと口の動き）") }
+        else if rmsDB != nil || f0Hz != nil { parts.append("声：だれの声か分からない") }
         if face {
             let keys = ["browInnerUp", "browDownLeft", "browDownRight", "eyeBlinkLeft", "eyeBlinkRight", "eyeSquintLeft", "eyeSquintRight", "jawOpen", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight"]
             let labels = ["眉上げ係数", "左眉下げ係数", "右眉下げ係数", "左まばたき係数", "右まばたき係数", "左目細め係数", "右目細め係数", "開口係数", "左口角係数", "右口角係数", "左口角下げ係数", "右口角下げ係数"]
@@ -94,7 +95,11 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
     var diffCount: Int { segments.filter { $0.target != .voiceOn }.count }
     var voiceOnCount: Int { segments.filter { $0.target == .voiceOn }.count }   // 声が出た回数（v1.7〜）
     var voiceOnS: Double { segments.filter { $0.target == .voiceOn }.reduce(0) { $0 + $1.seconds } }
-    var markCount: Int { marks.count }
+    private(set) var familyNotes: [FamilyRecord] = []
+    var markCount: Int {
+        let represented = ReplayData.linkedFamilyNoteIDs(familyNotes: familyNotes, markTimes: markItems.map(\.tMs))
+        return marks.count + familyNotes.filter { !represented.contains($0.id) }.count
+    }
     let notes: [String]
     /// 家族の印（v1.13〜：詳しい中身をあとから付ける・変えるため）
     struct MarkItem: Identifiable { let tMs: Int64; let value: String; let detail: String?; let detailAt: Int64?; let by: String?; var id: Int64 { tMs } }
@@ -113,6 +118,34 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
     let changeRows: [(t: Double, keys: [String])]
     /// Saved per-frame acquisition state, in capture-time order (separate from re-analysis).
     let observations: [CamObservation]
+
+    func attachFamilyNotes(_ records: [FamilyRecord]) {
+        familyNotes = records.filter { $0.recordKind == "family_note" }
+    }
+
+    static func familyNote(_ note: FamilyRecord, isLinkedTo mark: MarkItem) -> Bool {
+        familyNote(note, isLinkedToMarkAt: mark.tMs)
+    }
+
+    static func familyNote(_ note: FamilyRecord, isLinkedToMarkAt timeMs: Int64) -> Bool {
+        let markID = "mark:\(timeMs)"
+        return note.id == markID
+            || note.observationReference?.eventId == markID
+            || note.eventAtMs == timeMs
+    }
+
+    static func linkedFamilyNoteIDs(familyNotes: [FamilyRecord], markTimes: [Int64]) -> Set<String> {
+        var usedMarks = Set<Int64>()
+        var linkedNotes = Set<String>()
+        for note in familyNotes {
+            guard let markTime = markTimes.first(where: {
+                !usedMarks.contains($0) && familyNote(note, isLinkedToMarkAt: $0)
+            }) else { continue }
+            usedMarks.insert(markTime)
+            linkedNotes.insert(note.id)
+        }
+        return linkedNotes
+    }
 
     /// 標準偏差の下限の決め方（v1.18〜）。recorded：記録の baseline 行の std_floor（無ければ指標の下限）。defaults：いつも指標の下限。
     /// calibrated：その人の最大から、行ごとに決め直した下限（Calibration.floors。試すモードの「下限を変えた後」）
@@ -417,7 +450,7 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
                 let labels = keys.map { key -> String in
                     let name = key.split(separator: ":", maxSplits: 1).first.map(String.init) ?? key
                     let direction = key.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init)
-                    let label = name == "voice_on" ? "発声候補（口元・F0、話者未確認）" : (Metric(rawValue: name)?.label ?? name)
+                    let label = name == "voice_on" ? DiffTarget.voiceOnLabel : (Metric(rawValue: name)?.label ?? name)
                     return label + (direction.map { "・\($0)" } ?? "")
                 }
                 if !labels.isEmpty { list.append(ReplayEvent(t: et, kind: .savedObservation, text: "当時保存した検出結果：" + labels.joined(separator: "、"))) }
@@ -428,7 +461,7 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
                 let state = e["value"] as? String ?? "unknown"
                 let ending = state == "interrupted" ? "・取得中断で区切り" : state == "recording_ended" ? "・観察終了で区切り" : state == "ended" ? "・終了" : "・状態不明"
                 list.append(ReplayEvent(t: start, kind: .savedObservation,
-                    text: "当時保存した発声候補区間（口元・F0、話者未確認）：\(String(format: "%.1f", duration))秒\(ending)", startT: start))
+                    text: "当時保存した「声が出た」の区間：\(String(format: "%.1f", duration))秒\(ending)", startT: start))
             case "co_change":
                 let names = (e["metrics"] as? [String] ?? []).compactMap { Metric(rawValue: $0)?.label }
                 let duration = (e["duration_s"] as? NSNumber)?.doubleValue
@@ -458,17 +491,18 @@ final class ReplayData: Identifiable, @unchecked Sendable {   // 作ったあと
             let profile = row["candidate_person_id"] as? String
             let label: String
             switch kind {
-            case .subjectCandidate: label = "本人の声候補"
-            case .caregiverCandidate: label = "登録介助者の声候補" + (profile.map { "（プロフィールID \($0)）" } ?? "")
-            case .unknown: label = "話者不明・判定保留"
+            // 撮る側・見る側と同じ言い方（「声：〇〇に近い（参考）」）。名前はリプレイの画面で入れる（ReplayView の replayEventLabel）
+            case .subjectCandidate: label = SpeakerCandidateDisplay.voiceText(name: "記録している人")
+            case .caregiverCandidate: label = SpeakerCandidateDisplay.voiceText(name: "登録した介助者" + (profile.map { "（プロフィールID \($0)）" } ?? ""))
+            case .unknown: label = SpeakerCandidateDisplay.unknownVoiceText
             }
-            let state = status == "candidate" && kind != .unknown ? "当時保存した話者候補"
-                : status == "unknown" || kind == .unknown ? "当時保存した判定保留結果" : "当時保存した結果"
+            let state = status == "candidate" && kind != .unknown ? "当時保存した声の近さ"
+                : status == "unknown" || kind == .unknown ? "当時保存した声の近さ（分からない）" : "当時保存した結果"
             let source = row["candidate_input_source_id"] as? String ?? "入力元不明"
             let acquisition = row["acquisition_status"] as? String ?? "取得状態不明"
-            let method = row["candidate_method"] as? String ?? "判定方法不明"
+            let method = row["candidate_method"] as? String ?? "比べ方不明"
             list.append(ReplayEvent(t: end, kind: .speakerCandidate,
-                text: "\(state)：\(label)・対象区間 \(String(format: "%.1f", Double(windowMs) / 1000))秒・入力元 \(source)・\(acquisition)・\(method)・\(row["model"] as? String ?? "モデル版不明")。候補表示で、識別精度は未検証です",
+                text: "\(state)：\(label)・対象区間 \(String(format: "%.1f", Double(windowMs) / 1000))秒・入力元 \(source)・\(acquisition)・\(method)・\(row["model"] as? String ?? "モデル版不明")。近さの参考で、正しさは確かめていません",
                 startT: end - Double(windowMs) / 1000, candidatePersonID: profile, candidateKind: kind))
         }
         for s in segments {

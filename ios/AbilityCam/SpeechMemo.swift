@@ -17,6 +17,8 @@ final class FamilyVoiceInputModel: ObservableObject {
 
     private let analyzer: AudioAnalyzer?
     private var activeSessionID: String?
+    private var finalizedTranscript = ""
+    private var currentPartialTranscript = ""
     private var generation = 0
     private var startTask: Task<Void, Never>?
 
@@ -37,15 +39,17 @@ final class FamilyVoiceInputModel: ObservableObject {
         guard let analyzer else { phase = .failed; errorMessage = "この画面ではマイク入力を利用できません。文字入力をご利用ください"; return }
         waveformLevels = [Double](repeating: 0, count: 36)
         inputHasSignal = false
+        finalizedTranscript = ""
+        currentPartialTranscript = ""
         phase = .starting; errorMessage = nil
         generation += 1
         let requestGeneration = generation
         startTask = Task { [weak self] in
             do {
-                let startMs = try await analyzer.beginOnDeviceTranscription { [weak self] text, final, error in
+                let startMs = try await analyzer.beginOnDeviceTranscription { [weak self] text, final, startsNewSegment, error in
                     Task { @MainActor in
                         guard let self, self.generation == requestGeneration else { return }
-                        self.receive(text: text, final: final, error: error)
+                        self.receive(text: text, final: final, startsNewSegment: startsNewSegment, error: error)
                     }
                 }
                 guard let self, self.generation == requestGeneration else { analyzer.cancelOnDeviceTranscription(); return }
@@ -109,8 +113,26 @@ final class FamilyVoiceInputModel: ObservableObject {
         return FamilyVoiceTranscription(sessions: sessions, savedText: savedText, declaredInputter: declaredInputter)
     }
 
-    private func receive(text: String?, final: Bool, error: String?) {
-        if let text, !text.isEmpty { updateActive { $0.originalText = text } }
+    private func receive(text: String?, final: Bool, startsNewSegment: Bool, error: String?) {
+        if startsNewSegment, !currentPartialTranscript.isEmpty {
+            finalizedTranscript = FamilyVoiceTranscriptText.replacingLatestPartial(previousText: finalizedTranscript,
+                                                                                     latestPartial: currentPartialTranscript)
+            currentPartialTranscript = ""
+        }
+        if let text, !text.isEmpty {
+            let transcript: String
+            if final {
+                finalizedTranscript = FamilyVoiceTranscriptText.replacingLatestPartial(previousText: finalizedTranscript,
+                                                                                         latestPartial: text)
+                currentPartialTranscript = ""
+                transcript = finalizedTranscript
+            } else {
+                currentPartialTranscript = text
+                transcript = FamilyVoiceTranscriptText.replacingLatestPartial(previousText: finalizedTranscript,
+                                                                                latestPartial: currentPartialTranscript)
+            }
+            updateActive { $0.originalText = transcript }
+        }
         if let error {
             updateActive { if $0.endedAtMs == nil { $0.endedAtMs = Int64(Date().timeIntervalSince1970 * 1000) }; $0.status = "failed" }
             errorMessage = error

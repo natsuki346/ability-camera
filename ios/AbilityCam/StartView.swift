@@ -23,8 +23,6 @@ struct PersonStartView: View {
     @State private var caregiverVoiceTarget: CaregiverVoiceTarget?
     @State private var deleteVoiceTarget: CaregiverVoiceTarget?
     @State private var started = 0          // 触覚を返すきっかけ
-    @State private var recoveredNoteDrafts = FamilyNoteDraftStore.loadAll()
-    @State private var selectedRecoveredDraft: FamilyNoteDraftEnvelope?
     @State private var faceScanTarget: FaceScanTarget?
     @AppStorage("cameraLens") private var cameraLens = CameraLens.wide.rawValue
 
@@ -36,7 +34,6 @@ struct PersonStartView: View {
                     Spacer(minLength: 12)
                     faceLine
                     if let review = model.sessionReview { sessionReviewCard(review) }
-                    if !recoveredNoteDrafts.isEmpty { recoveredNoteDraftSection }
                     Text("だれを記録しますか")
                         .font(.title2.bold())
                         .foregroundStyle(.primary)
@@ -50,7 +47,7 @@ struct PersonStartView: View {
                     caregiverSection
                     Spacer(minLength: 12)
                     lensPicker
-                    Label("映像と音声は保存しません", systemImage: "lock")
+                    Label("映像と音声は保存しません。家族のメモは文字で残します", systemImage: "lock")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -62,17 +59,7 @@ struct PersonStartView: View {
         }
         .background(Color(.systemBackground))
         .sensoryFeedback(.impact(weight: .light), trigger: started)
-        .onAppear(perform: reloadRecoveredNoteDrafts)
         .sheet(isPresented: $showSettings) { SettingsView(link: model.link) }
-        .sheet(item: $selectedRecoveredDraft) { envelope in
-            let source = SessionStore.dir.appendingPathComponent(envelope.sourceFile)
-            FamilyNoteEditorSheet(record: Self.recoveredRecord(envelope.record), sourceURL: source,
-                                  audioAnalyzer: audioAnalyzer) { updated in
-                FamilyNoteDraftStore.remove(id: updated.id)
-                reloadRecoveredNoteDrafts()
-                model.familyRecordWasSaved(updated)
-            }
-        }
         .sheet(item: $faceScanTarget) { target in
             FaceRegistrationView(model: model, store: store, personID: target.id) {
                 faceScanTarget = nil
@@ -124,37 +111,38 @@ struct PersonStartView: View {
     /// 前回記録した人（いなければ、いちばん上の人）
     private var lastPerson: Person? { store.chooseOrder.first }
 
+    // 文字は Palette.face（ダークモードでは明るい色に替わる）。最初の画面の地は systemBackground なので、固定の濃紺は使わない
     private var caregiverSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("記録者・介助者").font(.title3.bold()).foregroundStyle(ContentView.navy)
+                Text("記録者・介助者").font(.title3.bold()).foregroundStyle(Palette.face)
                 Spacer()
                 Button { askCaregiverName = true } label: { Label("追加", systemImage: "plus") }
                     .buttonStyle(.bordered)
             }
             if let error = caregiverStore.persistenceError {
                 Label("記録者データを保存できませんでした：\(error)", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(ContentView.navy)
+                    .font(.caption).foregroundStyle(Palette.face)
                 Button("保存を再試行") { caregiverStore.retrySave() }.buttonStyle(.bordered)
             }
             if let error = relationshipStore.persistenceError {
                 Label("本人との関係を保存できませんでした：\(error)", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(ContentView.navy)
+                    .font(.caption).foregroundStyle(Palette.face)
                 Button("関係の保存を再試行") { relationshipStore.retrySave() }.buttonStyle(.bordered)
             }
             if caregiverStore.caregivers.isEmpty {
                 Text("記録者を追加できます。声の登録は任意で、登録しなくても観察を開始できます")
-                    .font(.callout).foregroundStyle(ContentView.navy.opacity(0.8))
+                    .font(.callout).foregroundStyle(Palette.face.opacity(0.8))
             } else {
                 ForEach(caregiverStore.caregivers) { caregiver in
                     VStack(alignment: .leading, spacing: 7) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(caregiver.name).font(.headline).foregroundStyle(ContentView.navy)
+                            Text(caregiver.name).font(.headline).foregroundStyle(Palette.face)
                             Spacer()
                             Text(caregiver.voiceStatus).font(.caption).foregroundStyle(.secondary)
                         }
                         if store.people.isEmpty {
-                            Text("本人との関係設定は話者識別に影響しません")
+                            Text("本人との関係は、だれの声に近いかの比べ方に影響しません")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
                             Menu("関係する本人（任意）") {
@@ -170,7 +158,7 @@ struct PersonStartView: View {
                                 }
                             }
                             .font(.caption)
-                            Text("関係設定は話者識別の条件ではありません")
+                            Text("関係は、だれの声に近いかを比べる条件ではありません")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         HStack(spacing: 8) {
@@ -178,7 +166,7 @@ struct PersonStartView: View {
                                 caregiverVoiceTarget = CaregiverVoiceTarget(id: caregiver.id)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(ContentView.navy)
+                            .tint(Palette.face)
                             if caregiver.speaker?.model == SpeakerCriteria.model {
                                 Button("別の声でテスト") { caregiverVoiceTarget = CaregiverVoiceTarget(id: caregiver.id) }
                                     .buttonStyle(.bordered)
@@ -195,8 +183,8 @@ struct PersonStartView: View {
                                 caregiverStore.caregivers.first(where: { $0.id == id })?.name
                                     ?? store.people.first(where: { $0.id == id })?.displayName
                             } ?? "不明"
-                            Text("別サンプル：\(Self.voiceTestLabel(latest.outcome))・候補 \(candidateName)・精度未検証")
-                                .font(.caption).foregroundStyle(ContentView.navy.opacity(0.85))
+                            Text("別サンプル：\(Self.voiceTestLabel(latest.outcome))・近い人 \(candidateName)・参考（正しさは確かめていません）")
+                                .font(.caption).foregroundStyle(Palette.face.opacity(0.85))
                         }
                     }
                     .padding(10)
@@ -209,9 +197,9 @@ struct PersonStartView: View {
 
     private static func voiceTestLabel(_ outcome: CaregiverVoiceTestOutcome) -> String {
         switch outcome {
-        case .match: "一致候補"
-        case .differentCandidate: "別候補"
-        case .undecided: "判定保留"
+        case .match: "登録した声に近い（参考）"
+        case .differentCandidate: "別の人の声に近い（参考）"
+        case .undecided: "だれに近いか分からない"
         }
     }
 
@@ -248,7 +236,12 @@ struct PersonStartView: View {
     }
 
     @ViewBuilder private var faceLine: some View {
-        if let note = model.startNote {
+        if model.xiaoModeActive {
+            Label(model.previewFace.map { $0 ? "XIAOの映像で顔を検出しています" : "XIAOからの映像を待っています" }
+                    ?? (model.xiaoInputStatus.isEmpty ? "XIAO受信器に接続中" : model.xiaoInputStatus),
+                  systemImage: model.previewFace == true ? "face.smiling" : "dot.radiowaves.left.and.right")
+                .font(.callout.weight(.medium)).foregroundStyle(Palette.progress)
+        } else if let note = model.startNote {
             Label(note, systemImage: "info.circle")
                 .font(.callout).foregroundStyle(Palette.progress)
         } else if let found = model.previewFace {
@@ -265,37 +258,37 @@ struct PersonStartView: View {
     private func sessionReviewCard(_ review: SessionReviewOutcome) -> some View {
         let summary = review.summary
         return VStack(alignment: .leading, spacing: 5) {
-            Text("今回の記録結果").font(.headline).foregroundStyle(ContentView.navy)
+            Text("今回の記録結果").font(.headline).foregroundStyle(Palette.face)
             Text("終了状態：\(SessionEndLabel.text(summary))")
-                .font(.callout.weight(.medium)).foregroundStyle(ContentView.navy)
+                .font(.callout.weight(.medium)).foregroundStyle(Palette.face)
             if summary.frames > 0 {
                 Text("顔の解析フレーム：\(summary.frames)件・顔を検出した時間：\(ContentView.duration(summary.faceS))")
-                    .font(.callout).foregroundStyle(ContentView.navy)
+                    .font(.callout).foregroundStyle(Palette.face)
             } else {
                 Text("顔の解析データ：記録内で確認できません")
-                    .font(.callout).foregroundStyle(ContentView.navy)
+                    .font(.callout).foregroundStyle(Palette.face)
             }
             Text(review.audioRows > 0
-                 ? "音量記録：\(review.audioRows)行・話者判定：\(review.speakerRows)区間"
+                 ? "音量記録：\(review.audioRows)行・声の近さ：\(review.speakerRows)区間"
                  : (review.hadMicrophoneInput ? "音量記録：保存行を確認できません" : "音量記録：マイク入力を取得できませんでした"))
-                .font(.callout).foregroundStyle(ContentView.navy)
+                .font(.callout).foregroundStyle(Palette.face)
             let notesText = review.familyNotes.map { "\($0)" } ?? "確認できません"
             Text("保存した家族の記録：印 \(summary.marks)件・場面 \(summary.scenes)件・気づき \(notesText)件")
-                .font(.callout).foregroundStyle(ContentView.navy)
+                .font(.callout).foregroundStyle(Palette.face)
             if let unconfirmed = review.unconfirmedFamilyRecords, unconfirmed > 0 {
-                Text("内容未確認：\(unconfirmed)件").font(.caption).foregroundStyle(ContentView.navy)
+                Text("内容未確認：\(unconfirmed)件").font(.caption).foregroundStyle(Palette.face)
             }
             if let unknown = review.unknownFamilyReviewRecords, unknown > 0 {
-                Text("確認状況不明：\(unknown)件").font(.caption).foregroundStyle(ContentView.navy)
+                Text("確認状況不明：\(unknown)件").font(.caption).foregroundStyle(Palette.face)
             }
             if !review.summarySaved {
                 Text("記録一覧の要約を保存できませんでした：\(review.summarySaveError ?? "理由不明")")
-                    .font(.caption).foregroundStyle(ContentView.navy)
+                    .font(.caption).foregroundStyle(Palette.face)
             }
             if review.pendingManualWrites > 0 {
-                Text("家族の印・場面の保存確認が未完了です").font(.caption).foregroundStyle(ContentView.navy)
+                Text("家族の印・場面の保存確認が未完了です").font(.caption).foregroundStyle(Palette.face)
                 if let message = model.manualSaveMessage, message.isFailure {
-                    Text(message.text).font(.caption).foregroundStyle(ContentView.navy)
+                    Text(message.text).font(.caption).foregroundStyle(Palette.face)
                 }
                 Button("保存を再試行") { model.retryManualSave() }.buttonStyle(.bordered)
             }
@@ -305,48 +298,6 @@ struct PersonStartView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ContentView.paleSlate.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(ContentView.navy.opacity(0.2), lineWidth: 1))
-    }
-
-    private var recoveredNoteDraftSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("中断した未保存メモ", systemImage: "exclamationmark.bubble")
-                .font(.headline).foregroundStyle(ContentView.navy)
-            ForEach(recoveredNoteDrafts) { envelope in
-                let sourceURL = SessionStore.dir.appendingPathComponent(envelope.sourceFile)
-                let sourceExists = FileManager.default.fileExists(atPath: sourceURL.path)
-                let previewText = envelope.record.prompt.flatMap { $0.isEmpty ? nil : $0 } ?? "音声入力の途中結果"
-                let eventTime = envelope.record.eventAtMs.map { ViewerView.time(ms: $0) } ?? "不明"
-                Button { selectedRecoveredDraft = envelope } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(previewText)
-                            .font(.callout.weight(.medium)).foregroundStyle(ContentView.navy)
-                            .lineLimit(2).multilineTextAlignment(.leading)
-                        Text("未保存・出来事時刻 \(eventTime)・記録ID \(envelope.record.observationReference?.recordingId ?? "不明")")
-                            .font(.caption).foregroundStyle(ContentView.navy.opacity(0.75))
-                        if !sourceExists { Text("元の記録ファイルを確認できません").font(.caption).foregroundStyle(.secondary) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(9)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(ContentView.navy.opacity(0.2), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .disabled(!sourceExists)
-            }
-        }
-        .padding(10)
-        .background(ContentView.paleSlate.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func reloadRecoveredNoteDrafts() {
-        recoveredNoteDrafts = FamilyNoteDraftStore.loadAll()
-    }
-
-    private static func recoveredRecord(_ input: FamilyRecord) -> FamilyRecord {
-        var record = input
-        guard let transcription = record.voiceTranscription else { return record }
-        record.voiceTranscription = transcription.markingUnfinishedSessionsInterrupted()
-        return record
     }
 
     /// 前回記録した人：大きなボタン1つ
@@ -442,7 +393,7 @@ private struct CaregiverVoiceEnrollmentSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(caregiver?.name ?? "記録者").font(.title2.bold()).foregroundStyle(ContentView.navy)
-                    Text("声の登録は任意です。特徴量はこの端末内に保護して保存し、原音声は保存しません。声の候補は本人確認や認証には使いません。")
+                    Text("声の登録は任意です。声の特徴を数値にして、この端末の中だけに保護して保存します。録音は保存しません。だれの声に近いかの参考にだけ使い、本人確認や認証には使いません。")
                         .font(.callout).foregroundStyle(ContentView.navy)
                     if let latestAttempt = caregiver?.voiceRegistrationAttempts.last {
                         VStack(alignment: .leading, spacing: 3) {
@@ -453,7 +404,7 @@ private struct CaregiverVoiceEnrollmentSheet: View {
                         .font(.caption).foregroundStyle(ContentView.navy.opacity(0.85))
                     }
                     if let enrollment = caregiver?.speaker {
-                        Text("現在の声特徴：登録 \(Date(timeIntervalSince1970: Double(enrollment.savedMs) / 1000).formatted(date: .abbreviated, time: .shortened))・\(enrollment.validS, specifier: "%.1f")秒")
+                        Text("今の声の登録：登録 \(Date(timeIntervalSince1970: Double(enrollment.savedMs) / 1000).formatted(date: .abbreviated, time: .shortened))・\(enrollment.validS, specifier: "%.1f")秒")
                             .font(.caption).foregroundStyle(ContentView.navy)
                     }
                     TextField("同意した人の名前", text: $consentBy)
@@ -485,20 +436,20 @@ private struct CaregiverVoiceEnrollmentSheet: View {
                         .buttonStyle(.borderedProminent).tint(ContentView.navy)
                         .disabled(consentBy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if caregiver?.speaker?.model == SpeakerCriteria.model {
-                            Button("登録と別の声で識別テスト") {
+                            Button("別に話した声で近さを試す") {
                                 Task { await model.startCaregiverVoiceIdentificationTest(caregiverID) }
                             }
                             .buttonStyle(.bordered)
                         }
                     }
-                    Text("識別テストは別の発声サンプルを端末内で照合します。結果は候補出力の試行記録であり、識別精度を保証しません。短い声・未登録の声・判定材料不足は不明になります。")
+                    Text("近さのテストは、別に話した声が、登録した声に近いかを端末の中で比べます。結果は参考の記録で、正しさは確かめていません。短い声・登録していない声・手がかりが足りないときは「だれに近いか分からない」になります。")
                         .font(.footnote).foregroundStyle(ContentView.navy.opacity(0.8))
                     if let latest = caregiver?.voiceTests.last {
                         let candidateName = latest.candidateID.flatMap { id in
                             store.caregivers.first(where: { $0.id == id })?.name
                                 ?? PersonStore.shared.people.first(where: { $0.id == id })?.displayName
                         } ?? "不明"
-                        Text("前回の別サンプル：\(Self.resultLabel(latest.outcome))・候補 \(candidateName)・\(Date(timeIntervalSince1970: Double(latest.testedAtMs) / 1000).formatted(date: .abbreviated, time: .shortened))")
+                        Text("前回の別サンプル：\(Self.resultLabel(latest.outcome))・近い人 \(candidateName)・\(Date(timeIntervalSince1970: Double(latest.testedAtMs) / 1000).formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption).foregroundStyle(ContentView.navy)
                     }
                     if let error = store.persistenceError {
@@ -522,9 +473,9 @@ private struct CaregiverVoiceEnrollmentSheet: View {
 
     private static func resultLabel(_ outcome: CaregiverVoiceTestOutcome) -> String {
         switch outcome {
-        case .match: "一致候補"
-        case .differentCandidate: "別候補"
-        case .undecided: "判定保留・不明"
+        case .match: "登録した声に近い（参考）"
+        case .differentCandidate: "別の人の声に近い（参考）"
+        case .undecided: "だれに近いか分からない"
         }
     }
 
@@ -568,15 +519,15 @@ private struct FaceRegistrationView: View {
 
                     Group {
                         if let baseline = person?.defaultFaceBaseline, baseline.isCompatible {
-                            Text("デフォルト顔基準線：登録済み（ID \(baseline.id.prefix(8))）。再スキャンが完了するまでは現在の基準線を使います")
+                            Text("顔の普段：登録済み（ID \(baseline.id.prefix(8))）。スキャンし直し終わるまでは、今の普段を使います")
                         } else if person?.defaultFaceBaseline != nil {
-                            Text("デフォルト顔基準線：互換性を確認できません。再スキャンして登録してください")
+                            Text("顔の普段：今のアプリでは使えない形です。スキャンし直して登録してください")
                         } else {
-                            Text("デフォルト顔基準線：未登録。この人の初期顔スキャンを完了すると登録されます")
+                            Text("顔の普段：未登録。この人の初めの顔スキャンを終えると登録します")
                         }
                     }
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(person?.defaultFaceBaseline?.isCompatible == true ? ContentView.navy : .orange)
+                    .foregroundStyle(ContentView.navy)   // オレンジは使わない（登録済みか・未登録かは文で分かる）
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(ContentView.paleSlate.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
@@ -610,7 +561,7 @@ private struct FaceRegistrationView: View {
                     .pickerStyle(.segmented)
                     .disabled(!model.cameraActive)
 
-                    Text("30秒の初期顔スキャンです。表情特徴量を集計してデフォルト基準線を登録します。本人確認には使わず、映像や顔の点は保存しません。")
+                    Text("30秒の初めの顔スキャンです。表情の数値をまとめて、この人の顔の普段（いつもの範囲）として登録します。本人確認には使わず、映像や顔の点は保存しません。")
                         .font(.footnote).foregroundStyle(ContentView.navy)
 
                     if let progress = model.faceRegistrationProgress, model.faceRegistrationPersonID == personID {
@@ -635,8 +586,10 @@ private struct FaceRegistrationView: View {
                         Text("結果：\(Self.outcome(result.outcome))・カメラ \(CameraLens(rawValue: result.camera)?.shortLabel ?? result.camera)")
                             .font(.callout.weight(.semibold)).foregroundStyle(ContentView.navy)
                         if let message = model.faceRegistrationSaveMessage {
-                            Text(message).font(.callout).foregroundStyle(
-                                message.hasPrefix("保存できません") || message.contains("登録が完了しません") ? .red : ContentView.navy)
+                            // 失敗も濃紺（赤は使わない）。アイコンと文で分ける
+                            Label(message, systemImage: message.hasPrefix("保存できません") || message.contains("登録が完了しません")
+                                  ? "exclamationmark.circle" : "info.circle")
+                                .font(.callout).foregroundStyle(ContentView.navy)
                             if message.hasPrefix("保存できません") || message.contains("保存できませんでした") {
                                 Button("保存を再試行") { model.retryFaceRegistrationSave() }.buttonStyle(.bordered)
                             }
@@ -651,7 +604,7 @@ private struct FaceRegistrationView: View {
                             .buttonStyle(.bordered)
                     }
 
-                    if let startError { Text(startError).font(.callout).foregroundStyle(.red) }
+                    if let startError { Label(startError, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(ContentView.navy) }
                     Button(observationButtonTitle,
                            action: proceed)
                         .buttonStyle(.borderedProminent)
@@ -690,10 +643,10 @@ private struct FaceRegistrationView: View {
     }
 
     private var observationButtonTitle: String {
-        if isScanning { return "スキャンを中止して基準線なしで観察" }
-        if model.faceRegistrationSaveMessage == "保存中" { return "基準線を保存中…" }
+        if isScanning { return "スキャンを中止して、普段なしで観察" }
+        if model.faceRegistrationSaveMessage == "保存中" { return "普段を保存中…" }
         if result == nil, person?.defaultFaceBaseline?.isCompatible != true {
-            return "スキャンを省略して基準線なしで観察"
+            return "スキャンを省略して、普段なしで観察"
         }
         return "この人で観察を始める"
     }

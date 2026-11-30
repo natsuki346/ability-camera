@@ -7,21 +7,28 @@ enum SketchTone: String, CaseIterable, Identifiable {
 
     var palette: SketchPalette {
         switch self {
-        case .medium: SketchPalette(skin: 0xE2BE9C, line: 0x6B5448, brow: 0x6E5547, lip: 0xB98577)
-        case .light: SketchPalette(skin: 0xF0D9C4, line: 0x75604F, brow: 0x7A6050, lip: 0xC99686)
-        case .deep: SketchPalette(skin: 0xA97D5D, line: 0x4E3A30, brow: 0x4A372D, lip: 0x8C5E50, sclera: 0xEFE8DF)
-        case .none: SketchPalette(skin: 0xE6E2DC, line: 0x5E5852, brow: 0x625A54, lip: 0xBDB3AA)
+        case .medium: SketchPalette(skin: 0xE2BE9C, line: 0x6B5448, brow: 0x6E5547, lip: 0xB98577,
+                                    skinHighlight: 0xF0D8BF, skinShadow: 0xCDA582)
+        case .light: SketchPalette(skin: 0xF0D9C4, line: 0x75604F, brow: 0x7A6050, lip: 0xC99686,
+                                   skinHighlight: 0xFAECDD, skinShadow: 0xDCC1A8)
+        case .deep: SketchPalette(skin: 0xA97D5D, line: 0x4E3A30, brow: 0x4A372D, lip: 0x8C5E50,
+                                  sclera: 0xEFE8DF, skinHighlight: 0xC29270, skinShadow: 0x8F664A)
+        case .none: SketchPalette(skin: 0xE6E2DC, line: 0x5E5852, brow: 0x625A54, lip: 0xBDB3AA,
+                                  skinHighlight: 0xF2F0ED, skinShadow: 0xCDC9C3)
         }
     }
 }
 
 struct SketchPalette {
     var skin: Color, line: Color, brow: Color, lip: Color
+    var skinHighlight: Color, skinShadow: Color
     var iris = Color(hex: 0x6F6258), pupil = Color(hex: 0x2F2926), mouth = Color(hex: 0x7A4E48)
     var sclera = Color(hex: 0xF6F1EA), background = Color(hex: 0xF2EDE7)
 
-    init(skin: UInt32, line: UInt32, brow: UInt32, lip: UInt32, sclera: UInt32 = 0xF6F1EA) {
+    init(skin: UInt32, line: UInt32, brow: UInt32, lip: UInt32, sclera: UInt32 = 0xF6F1EA,
+         skinHighlight: UInt32? = nil, skinShadow: UInt32? = nil) {
         self.skin = Color(hex: skin); self.line = Color(hex: line); self.brow = Color(hex: brow); self.lip = Color(hex: lip)
+        self.skinHighlight = Color(hex: skinHighlight ?? skin); self.skinShadow = Color(hex: skinShadow ?? skin)
         self.sclera = Color(hex: sclera)
     }
 
@@ -62,6 +69,10 @@ struct FaceSketch: View {
     /// 部位を選んだときの説明表示用。選択操作だけを提供し、値や判定は作らない。
     var onRegionSelected: ((FaceRegion) -> Void)? = nil
     var selectedRegion: FaceRegion? = nil
+    var landmarks: FaceMesh? = nil
+    var highlightStrengths: [FaceRegion: Double] = [:]
+    var registeredFaceModel: RegisteredFaceModel? = nil
+    var keepsRegisteredPoseFixed = false
 
     /// 左右がこれを超えると、表情の数値は当てにならない
     static let sideLimit = 35.0
@@ -98,7 +109,7 @@ struct FaceSketch: View {
     static let subjectLeftOnScreenRight = true
 
     var body: some View {
-        let pal = shape == nil ? SketchPalette.unreadable : tone.palette
+        let pal = shape == nil && registeredFaceModel == nil ? SketchPalette.unreadable : tone.palette
         Canvas { ctx, sz in
             draw(&ctx, sz, pal)
         }
@@ -129,7 +140,7 @@ struct FaceSketch: View {
                 }
             }
         }
-        .rotationEffect(.degrees(roll))   // 頭の上が映像の右へ傾く（本人から見て左へ傾く）＝時計回り
+        .rotationEffect(.degrees(keepsRegisteredPoseFixed ? 0 : roll))   // 登録輪郭の位置と大きさを保ち、許可時は実測ロールだけ反映
         .scaleEffect(x: mirroredHorizontally ? -1 : 1, y: 1)
         .background {
             if showsBackground {
@@ -177,6 +188,68 @@ struct FaceSketch: View {
         }
 
         let jaw = v("jawOpen")
+        let modelBounds = CGRect(origin: .zero, size: sz)
+        let registeredPoints = registeredFaceModel?.modelPoints(in: modelBounds)
+        let livePoints = landmarks?.modelPoints(in: modelBounds).map { Dictionary(uniqueKeysWithValues: $0.enumerated().map { ($0.offset, $0.element) }) }
+        // The registered outline is the fixed canvas. Remove camera translation, scale, and roll
+        // from the live mesh with a similarity fit over the face oval before animating features.
+        let alignedLivePoints: [Int: CGPoint]? = {
+            guard let registeredPoints, let livePoints else { return livePoints }
+            let anchors = MeshTopology.faceOvalLandmarks.compactMap { index -> (CGPoint, CGPoint)? in
+                guard let live = livePoints[index], let model = registeredPoints[index] else { return nil }
+                return (live, model)
+            }
+            guard anchors.count >= 3 else { return livePoints }
+            let liveCenter = CGPoint(x: anchors.map { $0.0.x }.reduce(0, +) / CGFloat(anchors.count),
+                                     y: anchors.map { $0.0.y }.reduce(0, +) / CGFloat(anchors.count))
+            let modelCenter = CGPoint(x: anchors.map { $0.1.x }.reduce(0, +) / CGFloat(anchors.count),
+                                      y: anchors.map { $0.1.y }.reduce(0, +) / CGFloat(anchors.count))
+            var real = 0.0, imaginary = 0.0, energy = 0.0
+            for (live, model) in anchors {
+                let x = Double(live.x - liveCenter.x), y = Double(live.y - liveCenter.y)
+                let u = Double(model.x - modelCenter.x), v = Double(model.y - modelCenter.y)
+                real += x * u + y * v
+                imaginary += x * v - y * u
+                energy += x * x + y * y
+            }
+            guard energy > 1e-8 else { return livePoints }
+            let a = real / energy, b = imaginary / energy
+            return livePoints.mapValues { live in
+                let x = Double(live.x - liveCenter.x), y = Double(live.y - liveCenter.y)
+                let aligned = CGPoint(x: modelCenter.x + CGFloat(a * x - b * y),
+                                      y: modelCenter.y + CGFloat(b * x + a * y))
+                // Retain expression movement while preventing residual registration jitter.
+                return aligned
+            }
+        }()
+        var projectedPoints = registeredPoints ?? alignedLivePoints
+        if let registeredPoints, let alignedLivePoints {
+            // Keep the entire aligned live mesh for tracked iris centers, then blend only
+            // registered feature landmarks into the person's fixed model coordinates.
+            var animated = alignedLivePoints
+            for (index, registered) in registeredPoints {
+                guard let live = alignedLivePoints[index] else { continue }
+                animated[index] = CGPoint(x: registered.x + (live.x - registered.x) * 0.82,
+                                          y: registered.y + (live.y - registered.y) * 0.82)
+            }
+            projectedPoints = animated
+        }
+        func landmarkContour(_ indices: Set<Int>, from points: [Int: CGPoint]) -> Path? {
+            let vertices = indices.compactMap { points[$0] }
+            guard vertices.count > 2 else { return nil }
+            let center = CGPoint(x: vertices.map(\.x).reduce(0, +) / CGFloat(vertices.count),
+                                 y: vertices.map(\.y).reduce(0, +) / CGFloat(vertices.count))
+            let ordered = vertices.sorted {
+                atan2($0.y - center.y, $0.x - center.x) < atan2($1.y - center.y, $1.x - center.x)
+            }
+            var path = Path()
+            path.addLines(Self.curve(ordered, closed: true, steps: 6))
+            path.closeSubpath()
+            return path
+        }
+        let personalizedOutline = registeredPoints.flatMap { landmarkContour(MeshTopology.faceOvalLandmarks, from: $0) }
+        let liveOutline = alignedLivePoints.flatMap { landmarkContour(MeshTopology.faceOvalLandmarks, from: $0) }
+        let modelOutline = personalizedOutline ?? liveOutline
 
         // 耳：奥側は顔の後ろに隠れるよう先に、手前側は顔の上に後から描く
         func ear(_ side: Double) {
@@ -190,7 +263,9 @@ struct FaceSketch: View {
                    pal.line, 0.6, opacity: 0.6)
         }
         let earsFront = [-1.0, 1.0].filter { depth($0 * 0.9, -0.1) > 0.15 }
-        for side in [-1.0, 1.0] where !earsFront.contains(side) { ear(side) }
+        if modelOutline == nil {
+            for side in [-1.0, 1.0] where !earsFront.contains(side) { ear(side) }
+        }
 
         // 輪郭：額からほお、あご（jawOpen で少し下がる）
         var outline: [CGPoint] = []
@@ -199,22 +274,32 @@ struct FaceSketch: View {
         for (x, y, z) in half { outline.append(Q(x, y, z)) }
         outline.append(Q(0, 0.98 + 0.10 * jaw, 0.7))
         for (x, y, z) in half.dropFirst().reversed() { outline.append(Q(-x, y, z)) }
-        var face = Self.polyline(Self.curve(outline, closed: true)); face.closeSubpath()
-        ctx.fill(face, with: .color(pal.skin))
-        stroke(face, pal.line, 1.3)
-        for side in earsFront { ear(side) }
-
-        // 違いが出ている部位（v1.14〜）：部位のまわりに、指標の色の薄い光と縁取り（顔の色・形は変えない）
-        func glow(_ cx: Double, _ cy: Double, _ rx: Double, _ ry: Double, _ color: Color) {
-            let a = P(cx - rx, cy - ry, 0.8), b = P(cx + rx, cy + ry, 0.8)
-            let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-            let path = Path(roundedRect: rect, cornerRadius: rect.height / 2)
-            ctx.fill(path, with: .color(color.opacity(0.28)))
-            ctx.stroke(path, with: .color(pal.line.opacity(0.8)), style: StrokeStyle(lineWidth: max(3, 3.2 * lw), dash: []))
-            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: max(1.5, 1.8 * lw), dash: []))
+        var genericFace = Self.polyline(Self.curve(outline, closed: true)); genericFace.closeSubpath()
+        let face = modelOutline ?? genericFace
+        ctx.fill(face, with: .linearGradient(
+            Gradient(colors: [pal.skinHighlight, pal.skin, pal.skinShadow]),
+            startPoint: CGPoint(x: sz.width * 0.20, y: sz.height * 0.12),
+            endPoint: CGPoint(x: sz.width * 0.82, y: sz.height * 0.90)))
+        if livePoints != nil, let projectedPoints, let modelOutline {
+            var meshPath = Path()
+            for (start, end) in MeshTopology.sketchTessellation {
+                guard let a = projectedPoints[start], let b = projectedPoints[end] else { continue }
+                meshPath.move(to: a)
+                meshPath.addLine(to: b)
+            }
+            var meshContext = ctx
+            meshContext.clip(to: modelOutline)
+            meshContext.stroke(meshPath, with: .color(Color.white.opacity(0.34)),
+                               style: StrokeStyle(lineWidth: max(0.3, min(sz.width, sz.height) / 360),
+                                                  lineCap: .round, lineJoin: .round))
         }
-        // 横を向いているときは、表情の部分を薄くする（参考程度）
-        if turnedAway { ctx.opacity = 0.3 }
+        stroke(face, pal.line, 1.3)
+        if modelOutline == nil {
+            for side in earsFront { ear(side) }
+        }
+
+        // ライブ網目があるときは固定パーツを描かず、以降の目・眉・唇は同じランドマーク座標だけから描く。
+        ctx.opacity = projectedPoints == nil ? (turnedAway ? 0.3 : 1) : 0
 
         for side in [-1.0, 1.0] {
             // 眉：眉頭は browDown で下がって内へ、browInnerUp で上がる。眉尻は browOuterUp で上がる。眉頭が太く眉尻へ細く
@@ -309,16 +394,111 @@ struct FaceSketch: View {
         stroke(Self.polyline(upperIn), pal.line, 1.2, opacity: 0.85)
         if open > 0.004 { stroke(Self.polyline(lowerIn), pal.line, 0.8, opacity: 0.6) }
 
-        // Draw highlights last so moving lips, brows, and eyelids cannot cover them.
-        for (region, colors) in highlights {
-            for (index, color) in colors.enumerated() {
-                let inset = Double(index) * 0.035
-                switch region {
-                case .brows: for side in [-1.0, 1.0] { glow(side * 0.30, -0.34, 0.22 - inset, 0.09 - inset / 2, color) }
-                case .eyes: for side in [-1.0, 1.0] { glow(side * 0.31, -0.10, 0.19 - inset, 0.11 - inset / 2, color) }
-                case .nose: glow(0, 0.17, 0.15 - inset, 0.13 - inset / 2, color)
-                case .mouth: glow(0, 0.52, 0.30 - inset, 0.14 - inset / 2, color)
+        ctx.opacity = turnedAway ? 0.3 : 1
+        if let projectedPoints {
+            drawLandmarks(&ctx, size: sz, points: projectedPoints,
+                          hasLiveLandmarks: livePoints != nil, strengths: highlightStrengths)
+        }
+    }
+
+    private func drawLandmarks(_ ctx: inout GraphicsContext, size: CGSize, points: [Int: CGPoint],
+                               hasLiveLandmarks: Bool, strengths: [FaceRegion: Double]) {
+        func contourPoints(_ indices: Set<Int>) -> [CGPoint] {
+            let vertices = indices.compactMap { points[$0] }
+            guard vertices.count > 2 else { return [] }
+            let center = CGPoint(x: vertices.map(\.x).reduce(0, +) / CGFloat(vertices.count),
+                                 y: vertices.map(\.y).reduce(0, +) / CGFloat(vertices.count))
+            return vertices.sorted {
+                atan2($0.y - center.y, $0.x - center.x) < atan2($1.y - center.y, $1.x - center.x)
+            }
+        }
+        func contour(_ indices: Set<Int>) -> Path {
+            let ordered = contourPoints(indices)
+            guard ordered.count > 2 else { return Path() }
+            var path = Path()
+            path.addLines(Self.curve(ordered, closed: true, steps: 6))
+            path.closeSubpath()
+            return path
+        }
+
+        // Measured eyelid contours form the eye opening. The blink blendshape controls whether
+        // the subtle sclera remains visible; no synthetic iris is placed on the model.
+        for (indices, blinkKey) in [(MeshTopology.leftEyeLandmarks, "eyeBlinkLeft"),
+                                    (MeshTopology.rightEyeLandmarks, "eyeBlinkRight")] {
+            let eye = contour(indices)
+            let blink = shape?[blinkKey] ?? 0
+            let isOpen = !hasLiveLandmarks || blink < DiffCriteria.eyesClosedThreshold
+            if isOpen {
+                ctx.fill(eye, with: .color(Color(hex: 0xFBF8F2).opacity(0.78)))
+                if hasLiveLandmarks {
+                    let eyeBox = eye.boundingRect
+                    let irisCenters = [468, 473].compactMap { points[$0] }
+                        .filter { eye.contains($0) }
+                    for irisCenter in irisCenters {
+                        let irisRadius = max(1.7, min(min(size.width, size.height) * 0.026, eyeBox.height * 0.48))
+                        let irisRect = CGRect(x: irisCenter.x - irisRadius, y: irisCenter.y - irisRadius,
+                                              width: irisRadius * 2, height: irisRadius * 2)
+                        ctx.fill(Path(ellipseIn: irisRect), with: .color(Color(hex: 0x75604F)))
+                        ctx.stroke(Path(ellipseIn: irisRect), with: .color(Color(hex: 0x443A33).opacity(0.9)), lineWidth: 0.7)
+                        let pupilRadius = irisRadius * 0.53
+                        ctx.fill(Path(ellipseIn: CGRect(x: irisCenter.x - pupilRadius, y: irisCenter.y - pupilRadius,
+                                                        width: pupilRadius * 2, height: pupilRadius * 2)),
+                                 with: .color(Color(hex: 0x211F1D)))
+                    }
                 }
+            }
+            ctx.stroke(eye, with: .color(Color(hex: 0x55463E).opacity(0.96)),
+                       style: StrokeStyle(lineWidth: max(1.15, min(size.width, size.height) / 100), lineCap: .round, lineJoin: .round))
+        }
+        ctx.fill(contour(MeshTopology.leftEyebrowLandmarks), with: .color(Color(hex: 0x766A63).opacity(0.38)))
+        ctx.fill(contour(MeshTopology.rightEyebrowLandmarks), with: .color(Color(hex: 0x766A63).opacity(0.38)))
+        ctx.fill(contour(MeshTopology.outerLipLandmarks), with: .color(Color(hex: 0xC58E8A).opacity(0.40)))
+        ctx.fill(contour(MeshTopology.innerLipLandmarks), with: .color(Color(hex: 0x80645F).opacity(0.28)))
+
+        func path(_ pairs: MeshTopology.Pairs) -> Path {
+            var result = Path()
+            for (a, b) in pairs {
+                guard let start = points[a], let end = points[b] else { continue }
+                result.move(to: start); result.addLine(to: end)
+            }
+            return result
+        }
+        ctx.stroke(path(MeshTopology.eyebrows), with: .color(Color(hex: 0x66534A).opacity(0.90)), lineWidth: 1.0)
+        ctx.stroke(path(MeshTopology.lipsOuter + MeshTopology.lipsInner), with: .color(Color(hex: 0x754D47).opacity(0.88)), lineWidth: 1.0)
+        if let z = strengths[.brows] {
+            ctx.stroke(path(MeshTopology.eyebrows), with: .color(FaceChangeMarker.color(z: z)), lineWidth: 1.7)
+        }
+        if let z = strengths[.eyes] {
+            ctx.stroke(path(MeshTopology.eyes), with: .color(FaceChangeMarker.color(z: z)), lineWidth: 1.7)
+        }
+        if let z = strengths[.mouth] {
+            ctx.stroke(path(MeshTopology.lipsOuter + MeshTopology.lipsInner), with: .color(FaceChangeMarker.color(z: z)), lineWidth: 1.7)
+        }
+        if let z = strengths[.nose] {
+            ctx.stroke(path(MeshTopology.lipsOuter), with: .color(FaceChangeMarker.color(z: z)), lineWidth: 1.5)
+        }
+
+        let radius = max(2.2, min(3.2, self.size / 40))
+        var activeByIndex: [Int: Double] = [:]
+        for (region, z) in strengths {
+            for index in MeshTopology.representativeLandmarks(for: [region]) {
+                activeByIndex[index] = max(activeByIndex[index] ?? 0, abs(z))
+            }
+        }
+        let representativePoints = MeshTopology.representativeLandmarks(for: Set(FaceRegion.allCases))
+        for index in representativePoints {
+            guard let point = points[index] else { continue }
+            if let z = activeByIndex[index] {
+                let marker = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
+                ctx.stroke(Path(ellipseIn: marker), with: .color(.white), lineWidth: 1.2)
+                let centerRadius = radius * 0.64
+                let center = CGRect(x: point.x - centerRadius, y: point.y - centerRadius,
+                                    width: centerRadius * 2, height: centerRadius * 2)
+                ctx.fill(Path(ellipseIn: center), with: .color(FaceChangeMarker.color(z: z)))
+            } else {
+                let marker = CGRect(x: point.x - radius * 0.68, y: point.y - radius * 0.68,
+                                    width: radius * 1.36, height: radius * 1.36)
+                ctx.fill(Path(ellipseIn: marker), with: .color(.white.opacity(0.55)))
             }
         }
     }

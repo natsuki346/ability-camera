@@ -48,6 +48,7 @@ struct CameraHistoryView: View {
     @State private var sensorPicking = false
     @State private var sensorImports: [SensorImportEntry] = []
     @State private var sensorImportError: String?
+    @State private var familyNoteMarkCounts: [String: Int] = [:]
 
     var body: some View {
         NavigationStack {
@@ -59,7 +60,8 @@ struct CameraHistoryView: View {
                     ForEach(sessions.prefix(200)) { s in
                         NavigationLink(value: s.file) {
                             RecordRow(started: Date(timeIntervalSince1970: Double(s.startedMs) / 1000), durationS: s.durationS,
-                                      faceRatio: s.faceRatio, diffs: s.segments, marks: s.marks,
+                                      faceRatio: s.faceRatio, diffs: s.segments,
+                                      marks: s.marks + familyNoteMarkCounts[s.file, default: 0],
                                       endStatus: SessionEndLabel.text(s))
                         }
                     }
@@ -102,6 +104,9 @@ struct CameraHistoryView: View {
                 Task { await importSensor(url) }
             }
             .task { await loadSensorImports() }
+            .task(id: sessions.prefix(200).map(\.file).joined(separator: "|")) {
+                await loadFamilyNoteMarkCounts()
+            }
         }
     }
 
@@ -112,6 +117,19 @@ struct CameraHistoryView: View {
             }.value
         }
         catch { sensorImportError = "保存済みセンサー記録を読めません: \(error.localizedDescription)" }
+    }
+
+    private func loadFamilyNoteMarkCounts() async {
+        let files = sessions.prefix(200).map(\.file)
+        let counts = await Task.detached(priority: .utility) {
+            var result: [String: Int] = [:]
+            for file in files {
+                let count = SessionStore.additionalFamilyMarkCount(file: file)
+                if count > 0 { result[file] = count }
+            }
+            return result
+        }.value
+        familyNoteMarkCounts = counts
     }
 
     private func importSensor(_ url: URL) async {
@@ -153,7 +171,7 @@ struct OpenedRecordsView: View {
                     }
                     ForEach(errors, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
                 } footer: {
-                    Text("「ファイル」アプリから選んでください。開いた記録は一時表示です。この端末には保存されず、アプリを閉じると一覧から消えます")
+                    Text("「ファイル」アプリから選んでください。開いた記録は一時表示で、アプリを閉じると一覧から消えます。受け取った記録（.abilityrecord）は、読むためにこの端末の一時フォルダに取り出します。リプレイで家族のメモを足すと、開いた記録の隣のファイルに保存します")
                 }
                 Section {
                     if opened.isEmpty {
@@ -198,6 +216,7 @@ struct OpenedRecordsView: View {
                         do {
                             let replay = try ReplayData(data: bundle.original, name: bundle.manifest.originalFileName)
                             replay.sourceURL = originalURL
+                            replay.attachFamilyNotes(try FamilyRecordFile.load(for: originalURL))
                             let identity = AbilityRecordBundle.Identity(recordingId: bundle.manifest.recordingId,
                                 originalSHA256: bundle.manifest.originalSHA256, familySHA256: bundle.manifest.familySHA256)
                             return .success(OpenedRecordPayload(replay: replay, identity: identity,
@@ -213,6 +232,7 @@ struct OpenedRecordsView: View {
                     let identity = try AbilityRecordBundle.identity(original: bytes, fileName: url.lastPathComponent, family: family)
                     let replay = try ReplayData(data: bytes, name: url.lastPathComponent)
                     replay.sourceURL = url
+                    replay.attachFamilyNotes(try FamilyRecordFile.load(for: url))
                     return .success(OpenedRecordPayload(replay: replay, identity: identity, stagingDirectory: nil))
                 } catch {
                     return .failure(error)
@@ -300,6 +320,7 @@ struct ReplayLoaderView: View {
                     let d = try Data(contentsOf: url)
                     let r = try ReplayData(data: d, name: url.lastPathComponent)
                     r.sourceURL = url
+                    r.attachFamilyNotes(try FamilyRecordFile.load(for: url))
                     return .success(r)
                 } catch {
                     return .failure(error)

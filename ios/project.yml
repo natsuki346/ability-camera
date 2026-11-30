@@ -31,10 +31,10 @@ targets:
       path: AbilityCam/Info.plist
       properties:
         CFBundleDisplayName: Ability Cam
-        NSCameraUsageDescription: 介助中のやり取りで、表情の変化をその場で解析するために使います。映像は保存せず、外にも送りません。
+        NSCameraUsageDescription: 介助中のやり取りで、表情の変化をその場で解析するために使います。映像は保存せず、インターネットには送りません。設定でオンにしたときだけ、近くの見る側の端末に小さな映像を送ります。
         NSMicrophoneUsageDescription: 声の大きさと高さの解析、および家族の音声メモの端末内文字起こしに使います。音声ファイルは保存せず、外にも送りません。
         NSSpeechRecognitionUsageDescription: 家族の音声メモから文字起こし案を端末内で作るために使います。音声は保存・送信せず、文字起こし案は家族が確認してから保存します。
-        NSLocalNetworkUsageDescription: 家の中の iPad や Mac に、顔の絵といつもとの違いを端末どうし直接送るために使います。映像・音声は送らず、インターネットは使いません。
+        NSLocalNetworkUsageDescription: 家の中の iPad や Mac に、顔の絵といつもとの違いを端末どうし直接送るためと、XIAO を使うときに同じ Wi-Fi の XIAO または Mac から映像と音声を受け取るために使います。映像は設定でオンにしたときだけ送り、音声は送りません。インターネットは使いません。
         NSBonjourServices: [_abilitycam._tcp, _abilitycam._udp]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

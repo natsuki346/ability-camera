@@ -22,6 +22,9 @@ struct ReplayView: View {
     @State private var speed = 1.0
     @State private var span = 60.0              // 帯に出す長さ（秒）
     @State private var sensorReplay = false
+    @State private var familyNotes: [FamilyRecord] = []
+    @State private var focusedFamilyNoteID: String?
+    @State private var familyNotesError: String?
     @AppStorage("sketchTone") private var sketchTone = SketchTone.medium
 
     static let speeds = [1.0, 2.0, 4.0]
@@ -75,7 +78,9 @@ struct ReplayView: View {
                         } else {
                             sketch(size: min(130, geo.size.width * 0.4)).frame(maxWidth: .infinity)
                         }
-                        ReplayTimeline(data: data, pos: pos, span: span)
+                        ReplayTimeline(data: data, pos: pos, span: span, familyNotes: familyNotes,
+                                       onSelectFamilyNote: selectFamilyNote)
+                        familyNotesTimeline
                         if !wide { lyrics(large: false) }
                         controls
                     }
@@ -88,7 +93,7 @@ struct ReplayView: View {
         }
         .navigationTitle("記録の振り返り")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $editMarks) { FamilyRecordSheet(data: data, selected: $selectedMark, position: $pos, audioAnalyzer: audioAnalyzer, saved: { reload?() }) }
+        .sheet(isPresented: $editMarks) { FamilyRecordSheet(data: data, selected: $selectedMark, position: $pos, audioAnalyzer: audioAnalyzer, saved: { reload?(); loadFamilyNotes() }) }
         .sheet(isPresented: $sharePresented, onDismiss: {
             if sharePresented == false {
                 shareStatus = "共有画面を閉じました。相手への送信・到達は確認していません"
@@ -96,6 +101,7 @@ struct ReplayView: View {
         }) {
             if let bundleURL { RecordActivitySheet(item: bundleURL) }
         }
+        .task(id: data.sourceURL?.path) { loadFamilyNotes() }
         .task(id: playing) { await play() }
     }
 
@@ -106,7 +112,7 @@ struct ReplayView: View {
             Text(RecordRow.date.string(from: Date(timeIntervalSince1970: data.startT))).font(.headline)
             Text(["長さ \(ContentView.duration(data.durationS))",
                   "顔 \(data.faceRatio.map { "\(Int(($0 * 100).rounded()))%" } ?? "–")",
-                  "違い \(data.diffCount)回", "保存数値から再解析した発声候補 \(data.voiceOnCount)区間（区間長合計 \(Int(data.voiceOnS.rounded()))秒）", "家族の印 \(data.markCount)",
+                  "違い \(data.diffCount)回", "保存した数値から数え直した「声が出た」 \(data.voiceOnCount)区間（合計 \(Int(data.voiceOnS.rounded()))秒）", "家族の印 \(data.markCount)",
                   data.camera.map { "カメラ \($0)" }].compactMap { $0 }.joined(separator: "・"))
                 .font(.callout).foregroundStyle(.secondary).monospacedDigit()
             ForEach(data.notes, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
@@ -195,6 +201,97 @@ struct ReplayView: View {
             }
             .padding(.vertical, 6)
         }
+    }
+
+    /// Family-authored notes remain in their sidecar, but are navigable from the replay timeline.
+    /// Selecting one seeks the camera replay to its saved event time so face and voice observations
+    /// from that same moment remain visible in the existing replay UI.
+    private var familyNotesTimeline: some View {
+        Group {
+            if !familyNotes.isEmpty || familyNotesError != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("気づきと同じ時刻の観察")
+                        .font(.headline)
+                    if let familyNotesError {
+                        Text(familyNotesError).font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(familyNotes) { note in
+                        Button {
+                            selectFamilyNote(note)
+                        } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(note.eventAtMs.map { Self.time(Double($0) / 1000) } ?? "時刻未設定")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("\(note.voiceTranscription == nil ? "文字" : "音声")：\(note.prompt?.isEmpty == false ? note.prompt! : "気づき（本文未入力）")")
+                                    .font(.callout).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.turn.down.right").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(focusedFamilyNoteID == note.id ? ContentView.navy.opacity(0.08) : Color(.secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(note.eventAtMs == nil)
+                    }
+                    if let note = focusedFamilyNote, let eventAtMs = note.eventAtMs,
+                       abs(pos - Double(eventAtMs) / 1000) <= 1.5 {
+                        let observation = nearestObservation(to: pos)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("気づき：\(note.prompt?.isEmpty == false ? note.prompt! : "本文未入力")")
+                                .font(.callout.weight(.semibold)).foregroundStyle(ContentView.navy)
+                            Text("同じ時刻のカメラ・声の記録")
+                                .font(.caption.weight(.semibold)).foregroundStyle(ContentView.navy)
+                            if let observation {
+                                Text(observation.summary)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("この時刻の解析フレームはありません")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ContentView.navy.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+    }
+
+    private var focusedFamilyNote: FamilyRecord? {
+        guard let focusedFamilyNoteID else { return nil }
+        return familyNotes.first { $0.id == focusedFamilyNoteID }
+    }
+
+    private func nearestObservation(to time: Double) -> CamObservation? {
+        data.observations.min { abs($0.t - time) < abs($1.t - time) }
+    }
+
+    private func loadFamilyNotes() {
+        guard let source = data.sourceURL else { familyNotes = []; return }
+        do {
+            familyNotes = try FamilyRecordFile.load(for: source)
+                .filter { $0.recordKind == "family_note" }
+                .sorted { ($0.eventAtMs ?? $0.enteredAtMs ?? 0) < ($1.eventAtMs ?? $1.enteredAtMs ?? 0) }
+            data.attachFamilyNotes(familyNotes)
+            familyNotesError = nil
+            if let focusedFamilyNoteID, !familyNotes.contains(where: { $0.id == focusedFamilyNoteID }) {
+                self.focusedFamilyNoteID = nil
+            }
+        } catch {
+            familyNotes = []
+            familyNotesError = "気づきを読み込めませんでした：\(error.localizedDescription)"
+        }
+    }
+
+    private func selectFamilyNote(_ note: FamilyRecord) {
+        guard let eventAtMs = note.eventAtMs else { return }
+        focusedFamilyNoteID = note.id
+        playing = false
+        pos = min(max(Double(eventAtMs) / 1000, data.startT), endT)
     }
 
     // MARK: 顔の絵
@@ -307,11 +404,13 @@ struct ReplayTimeline: View {
     let data: ReplayData
     let pos: Double
     let span: Double
+    var familyNotes: [FamilyRecord] = []
+    var onSelectFamilyNote: (FamilyRecord) -> Void = { _ in }
 
     private static let laneH: CGFloat = 26
     private static let diffRowH: CGFloat = 8
     private static let gap: CGFloat = 4
-    private static let labels = ["場面", "家族の印", "いつもとの違い", "顔の向き", "声候補"]
+    private static let labels = ["場面", "家族の印", "いつもとの違い", "顔の向き", "声の近さ"]   // いちばん下は話者の段（だれの声に近いかの参考）
     private var heights: [CGFloat] { [Self.laneH, Self.laneH, Self.diffRowH * CGFloat(DiffTarget.all.count), Self.laneH, 24] }
 
     var body: some View {
@@ -324,11 +423,25 @@ struct ReplayTimeline: View {
                 }
                 .frame(width: 64, alignment: .trailing)
                 .padding(.top, 18)
-                Canvas { ctx, size in draw(ctx, size) }
+                GeometryReader { canvasGeo in
+                    Canvas { ctx, size in draw(ctx, size) }
+                        .gesture(SpatialTapGesture().onEnded { value in
+                            let width = canvasGeo.size.width
+                            guard width > 0 else { return }
+                            let tappedTime = pos - span / 2 + Double(value.location.x / width) * span
+                            let tolerance = max(0.35, 20 * span / Double(width))
+                            if let note = familyNotes.compactMap({ note -> (FamilyRecord, Double)? in
+                                note.eventAtMs.map { (note, Double($0) / 1000) }
+                            }).min(by: { abs($0.1 - tappedTime) < abs($1.1 - tappedTime) }),
+                               abs(note.1 - tappedTime) <= tolerance {
+                                onSelectFamilyNote(note.0)
+                            }
+                        })
+                }
                     .frame(height: 18 + heights.reduce(0, +) + Self.gap * 3 + 16)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            Text("いつもとの違いの段は、上から \(DiffTarget.all.map(\.label).joined(separator: "・"))。アンバー＝いつもより強い・大きい・高い、青灰＝いつもより小さい・低い、墨紫＝目を閉じていた、焦げ茶＝口元・F0による発声候補（話者照合・普段との比較とは別）。区間長は0.5秒未満の短い間隔を含み、斜線は普段が無く比べていない時間")
+            Text("いつもとの違いの段は、上から \(DiffTarget.all.map(\.label).joined(separator: "・"))。アンバー＝いつもより強い・大きい・高い、青灰＝いつもより小さい・低い、墨紫＝目を閉じていた、焦げ茶＝声が出た（口の動きと声の高さで数えています。だれの声かは決めておらず、普段とも比べません）。区間の長さは0.5秒未満の短い間を含み、斜線は普段が無く比べていない時間。いちばん下の「声の近さ」は、登録した声のだれに近いかの参考です（焦げ茶＝記録している人、青灰＝登録した介助者、灰＝分からない）")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .ignore)
@@ -407,6 +520,31 @@ struct ReplayTimeline: View {
             ctx.draw(Text(name).font(.caption2.weight(.semibold)).foregroundColor(ViewerView.navy),
                      at: CGPoint(x: px + 3, y: ys[1] + heights[1] / 2), anchor: .leading)
         }
+        let linkedFamilyNoteIDs = ReplayData.linkedFamilyNoteIDs(
+            familyNotes: familyNotes, markTimes: data.markItems.map(\.tMs))
+        for note in familyNotes {
+            guard let eventAtMs = note.eventAtMs else { continue }
+            let noteTime = Double(eventAtMs) / 1000
+            guard noteTime >= t0 && noteTime <= t1 else { continue }
+            // A note explicitly tied to an existing mark shares that mark's marker and count.
+            let linked = linkedFamilyNoteIDs.contains(note.id)
+            if !linked {
+                let px = x(noteTime)
+                var line = Path()
+                line.move(to: CGPoint(x: px, y: ys[1]))
+                line.addLine(to: CGPoint(x: px, y: bottom))
+                ctx.stroke(line, with: .color(ContentView.navy.opacity(0.9)),   // 家族の記録は濃紺の点線（wording-guide の色）
+                           style: StrokeStyle(lineWidth: 2, dash: [2, 2]))
+                if px - lastLabelX > 56 {
+                    lastLabelX = px
+                    let input = note.voiceTranscription == nil ? "文字" : "音声"
+                    let body = note.prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let label = "\(input)：\(body.isEmpty ? "気づき" : String(body.prefix(10)))"
+                    ctx.draw(Text(label).font(.caption2.weight(.semibold)).foregroundColor(ContentView.navy),
+                             at: CGPoint(x: px + 3, y: ys[1] + heights[1] / 2), anchor: .leading)
+                }
+            }
+        }
 
         // Saved decisions remain capture-time results. Merge only adjacent same-profile
         // windows for legible labels; do not recalculate or fill gaps in replay.
@@ -420,11 +558,7 @@ struct ReplayTimeline: View {
         for run in displayRuns {
             let startX = x(run.startAt), endX = x(run.endAt)
             let rect = CGRect(x: max(0, startX), y: ys[4], width: max(2, min(endX, w) - max(0, startX)), height: heights[4])
-            let color: Color = switch run.kind {
-            case .subjectCandidate: Color(red: 0.0, green: 0.42, blue: 0.52)
-            case .caregiverCandidate: .purple
-            case .unknown: .gray
-            }
+            let color = Palette.speaker(run.kind)   // 撮る側・見る側と同じ色
             ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(color.opacity(0.78)))
             guard rect.width >= 30 else { continue }
             let labelX = rect.midX
@@ -880,7 +1014,7 @@ struct FamilyRecordSheet: View {
             let speaker = samples.reduce(into: 0) { (count: inout Int, observation: CamObservation) in
                 if observation.voiceSelf != nil { count += 1 }
             }
-            acquisition = "フレーム記録\(samples.count)件・顔検出\(faces)件・音量値\(audio)件・話者判定値\(speaker)件"
+            acquisition = "フレーム記録\(samples.count)件・顔検出\(faces)件・音量値\(audio)件・声の近さの値\(speaker)件"
         }
         return FamilyObservationReference(
             recordingId: data.recordingId,
@@ -970,14 +1104,17 @@ private func replayEventLabel(_ event: ReplayEvent) -> String {
     let name = SpeakerCandidateDisplay.label(kind: kind, personID: event.candidatePersonID,
         caregiverNames: SpeakerCandidateDisplay.nameMap(CaregiverStore.shared.caregivers.map { ($0.id, $0.name) }),
         subjectNames: SpeakerCandidateDisplay.nameMap(PersonStore.shared.people.map { ($0.id, $0.displayName) }))
+    // Replay.swift が書いた「声：登録した介助者（プロフィールID …）に近い（参考）」「声：記録している人に近い（参考）」に名前を入れる
     if kind == .caregiverCandidate {
         if let id = event.candidatePersonID {
-            return event.text.replacingOccurrences(of: "登録介助者の声候補（プロフィールID \(id)）",
-                                                    with: "登録介助者の声候補（\(name)）")
+            return event.text.replacingOccurrences(of: SpeakerCandidateDisplay.voiceText(name: "登録した介助者（プロフィールID \(id)）"),
+                                                    with: SpeakerCandidateDisplay.voiceText(name: name))
         }
-        return event.text.replacingOccurrences(of: "登録介助者の声候補", with: "登録介助者の声候補（登録者不明）")
+        return event.text.replacingOccurrences(of: SpeakerCandidateDisplay.voiceText(name: "登録した介助者"),
+                                               with: SpeakerCandidateDisplay.voiceText(name: "登録した介助者（登録者不明）"))
     }
-    return event.text
+    return event.text.replacingOccurrences(of: SpeakerCandidateDisplay.voiceText(name: "記録している人"),
+                                           with: SpeakerCandidateDisplay.voiceText(name: name))
 }
 
 struct FamilyNoteEditorSheet: View {
@@ -1010,6 +1147,7 @@ struct FamilyNoteEditorSheet: View {
     @State private var showDiscardConfirmation = false
     @State private var saveAfterVoiceStops = false
     @State private var isPersisting = false
+    @State private var discardingVoiceDraft = false
 
     init(record: FamilyRecord, data: ReplayData, audioAnalyzer: AudioAnalyzer?, saved: @escaping (FamilyRecord) -> Void) {
         self.init(record: record, sourceURL: data.sourceURL, audioAnalyzer: audioAnalyzer, latestObservedFrame: nil, saved: saved)
@@ -1039,7 +1177,7 @@ struct FamilyNoteEditorSheet: View {
     var body: some View {
         Group {
             if centeredLiveCard {
-                centeredCard
+                if startWithVoice { voiceCenteredCard } else { centeredCard }
             } else {
                 NavigationStack {
                     editorForm
@@ -1056,7 +1194,9 @@ struct FamilyNoteEditorSheet: View {
             applyVoiceDraft(sessions)
             persistLocalDraft()
         }
-        .onChange(of: voiceInput.phase) { _, phase in handleVoicePhase(phase) }
+        .onChange(of: voiceInput.phase) { _, phase in
+            handleVoicePhase(phase)
+        }
         .onChange(of: draft) { _, _ in persistLocalDraft() }
         .onChange(of: timeIsSet) { _, _ in updateDraftEventTime() }
         .onChange(of: eventDate) { _, _ in updateDraftEventTime() }
@@ -1072,10 +1212,12 @@ struct FamilyNoteEditorSheet: View {
             if voiceInput.isCapturing || voiceInput.isWaitingForResult { voiceInput.cancel() }
         }
         .confirmationDialog("保存していない入力があります。閉じる前に破棄しますか？", isPresented: $showDiscardConfirmation, titleVisibility: .visible) {
-            Button("破棄して閉じる", role: .destructive) { closeEditor() }
-            Button("入力に戻る", role: .cancel) {}
+            Button(centeredLiveCard && startWithVoice ? "保存せず閉じる" : "破棄して閉じる", role: .destructive) { closeEditor() }
+            Button(centeredLiveCard && startWithVoice ? "記録を続ける" : "入力に戻る", role: .cancel) {}
         } message: {
-            Text("音声入力や文章は保存されていません。閉じるとこの下書きは破棄されます")
+            Text(centeredLiveCard && startWithVoice
+                 ? "入力中の内容は保存されていません。記録を続けるか、保存せず閉じます。"
+                 : "音声入力や文章は保存されていません。閉じるとこの下書きは破棄されます")
         }
     }
 
@@ -1127,14 +1269,16 @@ struct FamilyNoteEditorSheet: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    TextField("何がありましたか？", text: promptField, axis: .vertical)
-                        .lineLimit(startWithVoice ? 4...9 : 6...12).textFieldStyle(.roundedBorder)
-                        .font(.body)
-                        .focused($promptFocused)
-                        .accessibilityLabel("何がありましたか？")
                     if startWithVoice {
-                        if let liveModel { AudioMemoWaveform(model: liveModel) }
+                        VoiceMemoWaveform(model: voiceInput)
                         compactVoiceControls
+                        voiceTranscriptField
+                    } else {
+                        TextField("何がありましたか？", text: promptField, axis: .vertical)
+                            .lineLimit(6...12).textFieldStyle(.roundedBorder)
+                            .font(.body)
+                            .focused($promptFocused)
+                            .accessibilityLabel("何がありましたか？")
                     }
                     DisclosureGroup("詳しく残す", isExpanded: $showDetails) {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1163,12 +1307,137 @@ struct FamilyNoteEditorSheet: View {
         .background(Color.white)
     }
 
+    private var voiceCenteredCard: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            Button(action: requestClose) {
+                Label("閉じる", systemImage: "xmark")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(ContentView.navy)   // 赤みはやめた（wording-guide の色）
+                    .padding(.horizontal, 13).padding(.vertical, 8)
+                    .background(ContentView.paleSlate, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("閉じる")
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("気づきを記録")
+                    .font(.headline).foregroundStyle(ContentView.navy)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let elapsed = voiceInput.startedAt.map { max(0, Int(context.date.timeIntervalSince($0))) } ?? 0
+                            VoiceMemoWaveform(model: voiceInput)
+                                .onChange(of: elapsed) { _, value in
+                                    if value >= 30 && !voiceLimitEnded {
+                                        voiceLimitEnded = true
+                                        if voiceInput.phase == .recording { voiceInput.finish() }
+                                    }
+                                }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("話した内容")
+                                .font(.callout.weight(.semibold)).foregroundStyle(ContentView.navy)
+                            TextField("音声認識した内容を確認・編集できます", text: promptField, axis: .vertical)
+                                .lineLimit(4...8)
+                                .font(.body).foregroundStyle(.black)
+                                .focused($promptFocused)
+                                .accessibilityLabel("話した内容")
+                                .padding(12)
+                                .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 190, alignment: .topLeading)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(ContentView.navy.opacity(0.30), lineWidth: 1))
+                            if voiceInput.phase == .processing {
+                                Text("文字起こしを確定しています…").font(.caption).foregroundStyle(.secondary)
+                            } else if voiceInput.phase == .failed, let error = voiceInput.errorMessage {
+                                Text(error).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Button {
+                            switch voiceInput.phase {
+                            case .recording:
+                                voiceInput.finish()
+                            case .ready, .failed, .cancelled, .idle:
+                                startVoiceInput()
+                            case .starting, .processing:
+                                break
+                            }
+                        } label: {
+                            let isRecording = voiceInput.phase == .recording
+                            // 赤・青緑はやめ、濃紺の文で統一。入力中かどうかはアイコン（pause／mic）と文、地の色（薄い青灰／白）で分ける
+                            let buttonColor = ContentView.navy
+                            let buttonBackground = isRecording ? ContentView.paleSlate : Color.white
+                            HStack(spacing: 8) {
+                                Image(systemName: isRecording ? "pause.fill" : "mic.fill")
+                                Text(voiceActionTitle)
+                            }
+                                .font(.callout.weight(.semibold)).foregroundStyle(buttonColor)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(buttonBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(buttonColor.opacity(0.65), lineWidth: 1.3))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(voiceInput.phase == .starting || voiceInput.phase == .processing
+                                  || (!voiceInput.canStart && voiceInput.phase != .recording))
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Button(action: requestSave) {
+                    Text("保存")
+                        .font(.callout.weight(.bold)).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(ContentView.navy, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSaveVoiceMemo)
+                .opacity(canSaveVoiceMemo ? 1 : 0.48)
+
+                if let saveMessage {
+                    Text(saveMessage).font(.caption).foregroundStyle(ContentView.navy)
+                }
+                if let saveError {
+                    Text(saveError).font(.caption).foregroundStyle(ContentView.navy)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(ContentView.navy.opacity(0.20), lineWidth: 1))
+            .shadow(color: .black.opacity(0.20), radius: 18, y: 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    private var canSaveVoiceMemo: Bool {
+        guard voiceInput.phase == .ready, !isPersisting, !saveAfterVoiceStops else { return false }
+        return !(draft.prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var voiceActionTitle: String {
+        switch voiceInput.phase {
+        case .recording: "音声入力を停止"
+        case .ready: "音声入力を再開"
+        case .starting: "音声入力を準備中"
+        case .processing: "文字起こしを確定中"
+        case .idle, .failed, .cancelled: "音声入力を開始"
+        }
+    }
+
     private func requestClose() {
         if hasUnsavedInput { showDiscardConfirmation = true }
         else { closeEditor() }
     }
 
     private func closeEditor() {
+        if centeredLiveCard && startWithVoice { discardingVoiceDraft = true }
         if voiceInput.isCapturing || voiceInput.isWaitingForResult { voiceInput.cancel() }
         FamilyNoteDraftStore.remove(id: draft.id)
         if let onClose { onClose() } else { dismiss() }
@@ -1219,7 +1488,7 @@ struct FamilyNoteEditorSheet: View {
     }
 
     private func persistLocalDraft() {
-        guard centeredLiveCard, let sourceURL else { return }
+        guard centeredLiveCard, !discardingVoiceDraft, let sourceURL else { return }
         let textFields = [draft.prompt, draft.observed, draft.interpretation, draft.evidence, draft.scene,
                           draft.action, draft.afterChange, draft.interpreter, draft.enteredBy,
                           draft.familyInterpretationMark]
@@ -1244,7 +1513,9 @@ struct FamilyNoteEditorSheet: View {
             .contains { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             || !voiceInput.sessions.isEmpty
         return (hasContent && draftNeedsSaving)
-            || voiceInput.metadata(savedText: draft.prompt, declaredInputter: draft.enteredBy) != persistedRecord.voiceTranscription
+            || voiceInput.metadata(savedText: draft.prompt, declaredInputter: draft.enteredBy)?
+                .forStorage(keepOriginal: FamilyTranscriptPolicy.keepOriginal, existing: persistedRecord.voiceTranscription)
+                != persistedRecord.voiceTranscription   // 保存する形（原文を外したもの）で比べる
     }
 
     @ViewBuilder
@@ -1253,24 +1524,28 @@ struct FamilyNoteEditorSheet: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
                 VStack(spacing: 8) {
-                    Label("音声入力中・\(elapsed)秒", systemImage: "mic.fill")
-                        .font(.headline).frame(maxWidth: .infinity)
-                    Button("音声入力を停止") { voiceInput.finish() }
-                        .font(.title3.weight(.bold)).buttonStyle(.borderedProminent).tint(ContentView.navy)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                    Button("キャンセル") { cancelVoiceInput() }
-                        .buttonStyle(.bordered)
+                    Button { voiceInput.finish() } label: {
+                        Text("音声入力を停止")
+                            .font(.title3.weight(.bold)).foregroundStyle(.black)
+                            .frame(maxWidth: .infinity, minHeight: 52)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white, lineWidth: 2))
+                            .padding(2)
+                            .background(ContentView.navy, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Button("キャンセル") { cancelVoiceInput() }.buttonStyle(.bordered)
                 }
+                .frame(maxWidth: .infinity)
                 .onChange(of: elapsed) { _, value in
                     if value >= 30 && !voiceLimitEnded { voiceLimitEnded = true; voiceInput.finish() }
                 }
             }
         } else if voiceInput.phase == .starting {
             VStack(spacing: 8) {
-                Label("端末内の音声認識を準備しています", systemImage: "hourglass")
-                    .font(.callout).foregroundStyle(ContentView.navy)
                 Button("キャンセル") { cancelVoiceInput() }.buttonStyle(.bordered)
             }
+            .frame(maxWidth: .infinity)
         } else if voiceInput.phase == .processing {
             VStack(spacing: 8) {
                 Label("停止しました。文字起こし案を処理しています", systemImage: "text.bubble")
@@ -1317,6 +1592,25 @@ struct FamilyNoteEditorSheet: View {
         }
     }
 
+    private var voiceTranscriptField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("話した内容・リアルタイム")
+                .font(.caption.weight(.semibold)).foregroundStyle(ContentView.navy)
+            TextField("話すと、認識した文字がここに表示されます", text: promptField, axis: .vertical)
+                .lineLimit(4...8)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .foregroundStyle(Color.black)
+                .focused($promptFocused)
+                .accessibilityLabel("話した内容・リアルタイム")
+                .padding(12)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white, lineWidth: 2))
+                .padding(2)
+                .background(ContentView.navy, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
     private var noteTextSection: some View {
         Section("家族の気づき") {
             Label(draftNeedsSaving ? "下書き・未保存" : familyRecordStatus,
@@ -1357,7 +1651,7 @@ struct FamilyNoteEditorSheet: View {
         if voiceInput.sessions.contains(where: { $0.originalText?.isEmpty == false }) {
             Text("文字起こし案・未確認")
                 .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
-            Text("周囲の声が混じることがあります。内容を確認・修正してください。話者候補は文字起こしの発言者確認ではありません")
+            Text("周囲の声が混じることがあります。内容を確認・修正してください。声の近さの表示は、文字起こしのだれが話したかを確かめたものではありません")
                 .font(.caption).foregroundStyle(.secondary)
             DisclosureGroup("認識された案の原文・入力区間") {
                 ForEach(voiceInput.sessions) { session in
@@ -1641,53 +1935,59 @@ struct FamilyNoteEditorSheet: View {
     }
 }
 
-private struct AudioMemoWaveform: View {
-    @ObservedObject var model: AnalysisModel
-
+private struct VoiceMemoWaveform: View {
+    @ObservedObject var model: FamilyVoiceInputModel
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-            let now = CACurrentMediaTime()
-            let samples = model.audioLevelHistory.samples.filter { $0.at >= now - AudioLevelHistory.windowSeconds && $0.at <= now }
-            let freshness = model.audioLevelHistory.freshness(at: now, staleAfter: 2)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("マイクの混合音量").font(.caption.weight(.semibold)).foregroundStyle(ContentView.navy)
+        TimelineView(.periodic(from: .now, by: 0.15)) { context in
+            let elapsed = model.startedAt.map { max(0, Int(context.date.timeIntervalSince($0))) } ?? 0
+            VStack(spacing: 12) {
+                Text(statusText(elapsed: elapsed))
+                    .font(.callout.weight(.semibold)).foregroundStyle(.black)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(Color.white, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white, lineWidth: 2))
                 Canvas { context, size in
                     let center = size.height / 2
                     var baseline = Path()
                     baseline.move(to: CGPoint(x: 0, y: center))
                     baseline.addLine(to: CGPoint(x: size.width, y: center))
-                    context.stroke(baseline, with: .color(ContentView.navy.opacity(0.16)), lineWidth: 1)
-                    for sample in samples {
-                        let x = CGFloat((sample.at - (now - AudioLevelHistory.windowSeconds)) / AudioLevelHistory.windowSeconds) * size.width
-                        let extent = CGFloat(AudioLevelHistory.envelopeFraction(for: sample.rmsDB)) * center
-                        guard extent > 0 else { continue }
+                    context.stroke(baseline, with: .color(Color.white.opacity(0.35)), lineWidth: 1)
+                    let levels = model.waveformLevels
+                    guard !levels.isEmpty else { return }
+                    let step = size.width / CGFloat(levels.count)
+                    for (index, level) in levels.enumerated() {
+                        let x = step * (CGFloat(index) + 0.5)
+                        let extent = max(2, CGFloat(level) * center * 0.88)
                         var bar = Path()
                         bar.move(to: CGPoint(x: x, y: center - extent))
                         bar.addLine(to: CGPoint(x: x, y: center + extent))
-                        context.stroke(bar, with: .color(ContentView.navy.opacity(0.82)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        context.stroke(bar, with: .color(.white.opacity(model.inputHasSignal ? 1 : 0.70)),
+                                       style: StrokeStyle(lineWidth: min(4, step * 0.46), lineCap: .round))
                     }
                 }
-                .frame(height: 46)
-                .accessibilityHidden(true)
-                Text(audioStatus(freshness, sampleCount: samples.count))
-                    .font(.caption2).foregroundStyle(ContentView.navy.opacity(0.78))
+                .frame(height: 70)
+                .accessibilityLabel(model.inputHasSignal ? "マイクの音量に反応しています" : "マイク入力を待っています")
+                // 音が入っていることは波形で見えるので、文は音が無いときだけ
+                Text(model.inputHasSignal ? " " : "話すと波形が反応します")
+                    .font(.caption).foregroundStyle(Color.white.opacity(0.86))
+                    .accessibilityHidden(model.inputHasSignal)
             }
-            .padding(8)
-            .background(ContentView.paleSlate.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+            .frame(maxWidth: .infinity)
+            .padding(12)
+            .background(ContentView.navy, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white, lineWidth: 2))
         }
     }
 
-    private func audioStatus(_ freshness: AudioLevelHistory.Freshness, sampleCount: Int) -> String {
-        guard model.running, model.audioInputAvailable else { return "マイク入力：未取得" }
-        switch freshness {
-        case .waiting:
-            return "マイク入力: 待機中"
-        case .stale:
-            return "マイク入力: 更新停止"
-        case .current:
-            return sampleCount > 0
-                ? "マイク入力中・周囲を含む音量"
-                : "マイク入力: 測定待ち"
+    private func statusText(elapsed: Int) -> String {
+        switch model.phase {
+        case .idle: "音声入力"
+        case .starting: "音声を準備しています"
+        case .recording: "音声入力中・\(elapsed)秒"
+        case .processing: "文字起こしを処理中"
+        case .ready: "入力結果を確認できます"
+        case .failed: "音声入力を確認してください"
+        case .cancelled: "音声入力を中止しました"
         }
     }
 }

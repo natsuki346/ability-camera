@@ -183,7 +183,7 @@ struct CameraShell: View {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.28).ignoresSafeArea()
-                        FamilyNoteEditorSheet(record: target.record, sourceURL: target.sourceURL,
+                        let editor = FamilyNoteEditorSheet(record: target.record, sourceURL: target.sourceURL,
                             audioAnalyzer: model.audioForFamilyNotes,
                             latestObservedFrame: { model.latestObservedFrameMs(for: target.record.observationReference?.recordingId ?? "") },
                             compactLiveMode: true, startWithVoice: liveFamilyNoteStartsWithVoice,
@@ -193,11 +193,16 @@ struct CameraShell: View {
                                 model.familyRecordWasSaved(record)
                             }
                             .frame(maxWidth: 460, maxHeight: min(geometry.size.height - 32, 660))
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(ContentView.navy.opacity(0.2), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.2), radius: 18, y: 8)
-                            .padding(16)
+                        if liveFamilyNoteStartsWithVoice {
+                            editor
+                        } else {
+                            editor
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(ContentView.navy.opacity(0.2), lineWidth: 1))
+                                .shadow(color: .black.opacity(0.2), radius: 18, y: 8)
+                                .padding(16)
+                        }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 }

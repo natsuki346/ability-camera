@@ -388,7 +388,9 @@ enum DiffTarget: Hashable {
     static let eyesClosedKey = "eyes_closed"
     static let eyesClosedLabel = "目を閉じている"
     static let voiceOnKey = "voice_on"
-    static let voiceOnLabel = "発声候補（口元・F0）"
+    /// 画面の名前（2026-11-21〜「声が出た」にそろえた。wording-guide）。口の動きと声の高さで数え、だれの声かは決めない。
+    /// 記録のキー（voice_on）と判定は変えない
+    static let voiceOnLabel = "声が出た"
 
     /// 画面・見る側・時間の流れに並べる順（表情4つ・目を閉じている・声2つ・声が出た）
     static let all: [DiffTarget] = Metric.main.filter(\.isFace).map { .metric($0) } + [.eyesClosed]

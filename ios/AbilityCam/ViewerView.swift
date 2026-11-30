@@ -399,8 +399,8 @@ struct ViewerView: View {
                 VStack(alignment: .leading, spacing: 4 * k) {
                     Text("観察状態").font(.system(size: 18 * k, weight: .semibold))
                     Text("対象：\(s?.personName ?? "未選択")")
-                    Text("デフォルト基準線：\(s?.baselineLoaded == true ? "読み込み済み" : "未読込")\(s?.defaultBaselineID.map { "（\($0.prefix(8))）" } ?? "")")
-                    Text("比較：\(s?.baselineSource == "default_face" ? "本人のデフォルト基準線" : (s?.baselineStatus ?? "未比較"))")
+                    Text("顔の普段：\(s?.baselineLoaded == true ? "読み込み済み" : "未読込")\(s?.defaultBaselineID.map { "（\($0.prefix(8))）" } ?? "")")
+                    Text("比較：\(s?.baselineSource == "default_face" ? "この人の顔の普段" : (s?.baselineStatus ?? "未比較"))")
                     Text("カメラ：\(s?.cameraPosition ?? "不明")・顔：\(s?.faceAcquisitionStatus ?? "状態不明")")
                 }
                 .font(.system(size: 14 * k)).foregroundStyle(.secondary)
@@ -438,7 +438,7 @@ struct ViewerView: View {
     private func faceReason(_ s: LiveState?) -> String? {
         guard let s else { return nil }
         if !s.recording { return "記録していません" }
-        if s.baselineLoaded != true { return s.baselineStatus ?? "デフォルト基準線を読み込めません" }
+        if s.baselineLoaded != true { return s.baselineStatus ?? "顔の普段を読み込めません" }
         if !s.baselineReady {
             return "普段を記録中 \(s.baselineSec ?? 0)/\(s.baselineTotal)秒" + (s.baselineWait.map { "（\($0)）" } ?? "")
         }
@@ -543,18 +543,18 @@ struct ViewerView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 顔・口元・F0による発声候補。音量活動、WeSpeakerの話者候補、普段との比較とは別。
+    /// 声が出た（口の動きと声の高さで数える）。音量・だれの声に近いか・普段との比較とは別。
     private func voiceOnRow(_ s: LiveState?, _ k: CGFloat) -> some View {
         let on = s.flatMap { $0.recording ? $0.voiceOn : nil }
         let sec = s?.diffs?.first { $0.metric == DiffTarget.voiceOnKey }?.seconds
-        let status = on == true ? "候補区間 \(sec ?? 0)秒" : on == false ? "候補区間なし" : (s?.recording == true ? "未取得" : "")
+        let status = on == true ? "\(sec ?? 0)秒" : on == false ? "出ていない" : (s?.recording == true ? "未取得" : "")
         return HStack(alignment: .center, spacing: 12 * k) {
             HStack(spacing: 6) {
                 Circle().fill(DiffTarget.voiceOnColor).frame(width: 10 * k, height: 10 * k)
                 Text(DiffTarget.voiceOnLabel).font(.system(size: 19 * k, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7)
             }
             .frame(width: 140 * k, alignment: .leading)
-            Text("口元・F0による候補。話者照合とは別。短い間隔を含む区間長")
+            Text("口の動きと声の高さで数えています。だれの声かは決めていません")
                 .font(.system(size: 12 * k)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(status)
@@ -589,7 +589,7 @@ struct ViewerView: View {
                     Text("現在、表示基準を超える普段との差はありません")
                         .font(.system(size: 14 * k)).foregroundStyle(.secondary)
                 } else if s.faceReadable, !baselineMatches {
-                    Text("模型は現在の顔形状を表示中。普段との差は未判定です。")
+                    Text("模型に今の顔の形を表示しています。普段とはまだ比べていません。")
                         .font(.system(size: 14 * k)).foregroundStyle(.secondary)
                 }
                 ForEach(currentMotions) { motion in
@@ -666,12 +666,13 @@ struct ViewerView: View {
             currentDBFS = "—"
         }
         let speaker: String
-        if !live { speaker = "更新停止・現在の話者判定なし" }
-        else if state?.recording != true { speaker = "観察停止・新しい話者判定なし" }
-        else if state?.speakerEnabled == false { speaker = "話者候補の解析なし" }
-        else if !rmsFresh { speaker = "音量更新停止・話者不明" }
+        // 撮る側と同じ言い方（wording-guide の「だれの声か」）
+        if !live { speaker = "声：更新が止まっています" }
+        else if state?.recording != true { speaker = "声：観察していません" }
+        else if state?.speakerEnabled == false { speaker = "声：だれに近いかは記録していません" }
+        else if !rmsFresh { speaker = "声：更新が止まっています" }
         else if let latestSample { speaker = currentSpeakerText(at: latestSample.at, sessionID: sessionID) }
-        else { speaker = "不明・判定結果なし" }
+        else { speaker = SpeakerCandidateDisplay.unknownVoiceText }
 
         return card(k) {
             VStack(alignment: .leading, spacing: 6 * k) {
@@ -731,11 +732,11 @@ struct ViewerView: View {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.3)))
                 HStack(spacing: (compact ? 8 : 14) * k) {
-                    speakerLegend(.subjectCandidate, "本人候補")
-                    speakerLegend(.caregiverCandidate, compact ? "介助者候補" : "登録介助者候補")
-                    speakerLegend(.unknown, compact ? "不明" : "不明・判定保留")
+                    speakerLegend(.subjectCandidate, "記録している人")
+                    speakerLegend(.caregiverCandidate, compact ? "介助者" : "登録した介助者")
+                    speakerLegend(.unknown, compact ? "分からない" : "だれに近いか分からない")
                 }
-                Text("直近の話者：\(speaker)")
+                Text(speaker)
                     .font(.system(size: 15 * k, weight: .semibold)).foregroundStyle(Self.navy).lineLimit(1)
                 HStack { Text("20秒前"); Spacer(); Text("最新の測定") }
                     .font(.system(size: 11 * k)).foregroundStyle(.secondary)
@@ -744,12 +745,10 @@ struct ViewerView: View {
     }
 
     private func currentSpeakerText(at time: TimeInterval, sessionID: String?) -> String {
-        guard let candidate = latestCandidate(at: time, sessionID: sessionID) else {
-            return "不明・判定結果なし"
-        }
-        guard candidate.status == "candidate", candidate.kind != .unknown else { return "不明・判定保留" }
+        guard let candidate = latestCandidate(at: time, sessionID: sessionID),
+              candidate.status == "candidate", candidate.kind != .unknown else { return SpeakerCandidateDisplay.unknownVoiceText }
         let label = speakerLabel(kind: candidate.kind, candidateID: candidate.candidateID, sessionID: candidate.sessionID)
-        return candidate.kind == .caregiverCandidate ? "\(label)（登録介助者候補）" : "\(label)・一致候補"
+        return SpeakerCandidateDisplay.voiceText(name: label)
     }
 
     private func latestCandidate(at time: TimeInterval, sessionID: String?) -> LiveSpeakerCandidate? {
@@ -779,20 +778,14 @@ struct ViewerView: View {
 
     private func speakerLabel(kind: SpeakerCandidateKind, candidateID: String?, sessionID: String?) -> String {
         guard let roster = link.profileRoster, roster.sessionID == sessionID else {
-            return kind == .caregiverCandidate ? "登録者不明" : kind == .subjectCandidate ? "本人候補" : "不明"
+            return kind == .caregiverCandidate ? "登録者不明" : kind == .subjectCandidate ? "記録している人" : "だれに近いか分からない"
         }
         return SpeakerCandidateDisplay.label(kind: kind, personID: candidateID,
             caregiverNames: SpeakerCandidateDisplay.nameMap(roster.caregivers.map { ($0.id, $0.name) }),
             subjectNames: roster.subjectID.map { [ $0: roster.subjectName ?? "" ] } ?? [:])
     }
 
-    private func speakerColor(_ kind: SpeakerCandidateKind) -> Color {
-        switch kind {
-        case .subjectCandidate: Color(red: 0.0, green: 0.42, blue: 0.52)
-        case .caregiverCandidate: .purple
-        case .unknown: .gray
-        }
-    }
+    private func speakerColor(_ kind: SpeakerCandidateKind) -> Color { Palette.speaker(kind) }   // 撮る側と同じ色
 
     private func speakerLegend(_ kind: SpeakerCandidateKind, _ label: String) -> some View {
         HStack(spacing: 4) {
@@ -812,8 +805,8 @@ struct ViewerView: View {
         }
         guard let result = SpeakerCandidateDisplay.overlappingResult(startAt: Double(change.startMs) / 1000,
                 endAt: Double(change.endMs) / 1000, intervals: intervals) else { return "" }
-        guard result.kind != .unknown else { return "｜話者不明・判定保留" }
-        return "｜\(speakerLabel(kind: result.kind, candidateID: result.personID, sessionID: change.sessionID))（候補）"
+        guard result.kind != .unknown else { return "｜" + SpeakerCandidateDisplay.unknownVoiceText }
+        return "｜" + SpeakerCandidateDisplay.voiceText(name: speakerLabel(kind: result.kind, candidateID: result.personID, sessionID: change.sessionID))
     }
 
     // MARK: 右：記録の状態・つながり・記録の質・違いが出た回数・印と場面
@@ -1013,8 +1006,9 @@ struct ViewerView: View {
                 .frame(height: 112 * k)
                 if let pending = link.latestPendingFamilyNoteStatus {
                     HStack(spacing: 8 * k) {
-                        Text(pending.state == "sending" ? "家族記録を送信中" : pending.state == "disconnected" ? "未接続・家族記録は未送信" : "家族記録の保存結果未確認")
-                            .font(.system(size: 11 * k, weight: .medium)).foregroundStyle(pending.state == "sending" ? Self.blue : .orange)
+                        Label(pending.state == "sending" ? "家族記録を送信中" : pending.state == "disconnected" ? "未接続・家族記録は未送信" : "家族記録の保存結果未確認",
+                              systemImage: pending.state == "sending" ? "arrow.up.circle" : "exclamationmark.circle")
+                            .font(.system(size: 11 * k, weight: .medium)).foregroundStyle(Self.navy)   // オレンジは使わない
                         Spacer(minLength: 0)
                         Button("再送") { link.retryFamilyNote(operationID: pending.operationID) }
                             .font(.system(size: 11 * k, weight: .semibold))
@@ -1080,8 +1074,11 @@ struct ViewerView: View {
                 }
                 if let receipt = link.latestEventStatus {
                     HStack(spacing: 8) {
-                        Text(eventStatusText(receipt)).font(.system(size: 12 * k, weight: .medium))
-                            .foregroundStyle(receipt.state == "saved" ? .green : receipt.state == "failed" ? .red : .secondary)
+                        // 色は濃紺だけ（緑・赤は使わない）。保存した・送信中・保存できないはアイコンと文で分ける
+                        Label(eventStatusText(receipt), systemImage: receipt.state == "saved" ? "checkmark.circle"
+                              : receipt.state == "failed" ? "exclamationmark.circle" : "arrow.up.circle")
+                            .font(.system(size: 12 * k, weight: .medium))
+                            .foregroundStyle(Self.navy)
                             .lineLimit(2)
                         if receipt.state == "failed" {
                             Button("再送信") { link.retryLatestEvent() }
@@ -1197,12 +1194,12 @@ private struct ViewerFamilyNoteSheet: View {
                 .frame(minHeight: 170)
 
             if let error = voiceInput.errorMessage, startWithVoice {
-                Text(error).font(.caption).foregroundStyle(.orange)
+                Label(error, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(ViewerView.navy)
             }
             if let status {
                 Label(statusLabel(status), systemImage: status.state == "saved" ? "checkmark.circle.fill" : status.state == "sending" ? "arrow.up.circle" : "exclamationmark.circle")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(status.state == "saved" ? .green : status.state == "sending" ? ViewerView.blue : .orange)
+                    .foregroundStyle(ViewerView.navy)   // 緑・オレンジは使わない。違いはアイコンと文で
                 if let reason = status.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
             }
 
@@ -1272,7 +1269,11 @@ private struct ViewerFamilyNoteSheet: View {
             return
         }
         let isVoice = voiceInput.sessions.contains { $0.originalText?.isEmpty == false }
-        let provenance = isVoice ? voiceInput.metadata(savedText: body, declaredInputter: target.subjectName) : nil
+        // 認識の原文は送らない・未送信の一時保存にも入れない（この端末の「認識の原文を残す（検証用）」がオンのときだけ残す）
+        let provenance = isVoice
+            ? voiceInput.metadata(savedText: body, declaredInputter: target.subjectName)?
+                .forStorage(keepOriginal: FamilyTranscriptPolicy.keepOriginal)
+            : nil
         let next = LiveFamilyNoteSubmission(protocolVersion: LiveFamilyNoteSubmission.currentProtocolVersion,
             operationID: UUID().uuidString.lowercased(), subjectID: target.subjectID, sessionID: target.sessionID,
             capturedAtMs: link.currentCaptureClockMs(), body: body,

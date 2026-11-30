@@ -32,20 +32,22 @@ enum FamilyReplayTests {
                      "camera-switch conditions were not exposed in replay")
         precondition(replay.events.first?.t == 2, "events were not sorted by observation time")
         precondition(replay.observations[0].summary.contains("顔未検出"))
-        precondition(replay.observations[0].summary.contains("話者不明"))
+        precondition(replay.observations[0].summary.contains("声：だれの声か分からない"))
         precondition(!replay.observations[0].summary.contains("反応なし"))
         precondition(replay.observations[1].audioAvailable == false && replay.observations[1].summary.contains("音声取得なし・中断"),
                      "explicit audio loss was not distinguished from silence")
         precondition(replay.observations[2].summary.contains("眉下げ係数"))
-        precondition(replay.events.contains { $0.text.contains("当時保存した検出結果") && $0.text.contains("発声候補") })
-        let savedVoiceInterval = replay.events.first { $0.text.contains("当時保存した発声候補区間") }
+        precondition(replay.events.contains { $0.text.contains("当時保存した検出結果") && $0.text.contains("声が出た") })
+        let savedVoiceInterval = replay.events.first { $0.text.contains("当時保存した「声が出た」の区間") }
         precondition(savedVoiceInterval?.t == 2.3 && savedVoiceInterval?.startT == 2.3 && savedVoiceInterval?.text.contains("取得中断で区切り") == true,
                      "saved voice candidate interval was lost or confused with re-analysis")
         let candidate = replay.events.first { $0.kind == .speakerCandidate }
         precondition(candidate.map { abs($0.t - 2.8) < 1e-9 && abs(($0.startT ?? -1) - 1.3) < 1e-9 && $0.candidatePersonID == "helper-1" } == true,
                      "saved speaker candidate did not retain the analyzed interval and caregiver ID")
-        precondition(candidate?.text.contains("登録介助者の声候補") == true && candidate?.text.contains("未検証") == true)
-        precondition(replay.events.contains { $0.kind == .speakerCandidate && $0.text.contains("判定保留結果") && $0.text.contains("話者不明") },
+        precondition(candidate?.text.contains("声：登録した介助者（プロフィールID helper-1）に近い（参考）") == true
+                     && candidate?.text.contains("正しさは確かめていません") == true)
+        precondition(replay.events.contains { $0.kind == .speakerCandidate && $0.text.contains("当時保存した声の近さ（分からない）")
+                     && $0.text.contains("声：だれに近いか分からない") },
                      "unknown speaker output was not distinguished as a held result in replay")
         print("Family event/time and saved-observation replay tests passed")
     }

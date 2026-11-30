@@ -15,7 +15,7 @@ enum Role: String, CaseIterable, Identifiable {
     var title: String { self == .camera ? "撮る側" : "見る側" }
     var detail: String {
         self == .camera ? "iPhone を胸に着けて、表情と声を記録します"
-                        : "iPad や Mac で、撮る側の顔の絵といつもとの違いをその場で見ます（何も保存しません）"
+                        : "iPad や Mac で、撮る側の顔の絵といつもとの違いをその場で見ます（記録は保存しません。送れていない家族のメモの文字だけ、送れるまでこの端末に一時保存します）"
     }
 
     static func availableRoles(isPhone: Bool, viewerEnabled: Bool = AppFeatureFlags.viewerEnabled) -> [Role] {
@@ -84,11 +84,16 @@ struct SettingsView: View {
     @AppStorage("speakerRecord") private var speakerRecord = false   // 話者の区別を記録する（v1.10〜、初めはオフ）
     @AppStorage("cameraLens") private var cameraLens = CameraLens.wide.rawValue
     @AppStorage("baselineSeconds") private var baselineSeconds = AnalysisModel.defaultBaselineSeconds
+    @AppStorage("xiaoInputEnabled") private var xiaoInputEnabled = false
+    @AppStorage("xiaoDirect") private var xiaoDirect = false
+    @AppStorage("xiaoDirectKey") private var xiaoDirectKey = ""
+    @AppStorage("xiaoReceiverHost") private var xiaoReceiverHost = ""
     @State private var allowed = AllowedViewers.all()
     @ObservedObject private var people = PersonStore.shared
     @AppStorage(SpeakerSettings.qosKey) private var speakerQoS = "utility"                       // 確かめる用（v1.10.3〜）
     @AppStorage(SpeakerSettings.unitsKey) private var speakerUnits = "cpuAndNeuralEngine"
     @State private var speakerDevOpen = false
+    @AppStorage(FamilyTranscriptPolicy.keepOriginalKey) private var keepRecognitionOriginal = false   // 確かめる用（初めはオフ）
     @State private var pendingLens: CameraLens?   // 記録中に選んだカメラ（確かめてから、閉じて新しく始める。v1.11.3〜）
     @Environment(\.dismiss) private var dismiss
 
@@ -115,6 +120,24 @@ struct SettingsView: View {
                     Text("つないだ相手の画面に「〇〇が見ています」「〇〇に状態を送りますか？」のように出ます。次につなぐときから使われます")
                 }
                 if link != nil {
+                    Section {
+                        Toggle("XIAO入力を使う", isOn: $xiaoInputEnabled)
+                            .disabled(people.inSession)
+                        if xiaoInputEnabled {
+                            Toggle("iPhoneで直接受信", isOn: $xiaoDirect).disabled(people.inSession)
+                            if xiaoDirect {
+                                SecureField("接続キー（32文字以上）", text: $xiaoDirectKey).textInputAutocapitalization(.never).autocorrectionDisabled().disabled(people.inSession)
+                            } else {
+                            TextField("MacのIPアドレス", text: $xiaoReceiverHost)
+                                .keyboardType(.decimalPad)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .disabled(people.inSession)
+                        }
+                            }
+                    } header: { Text("XIAO（試作入力）") } footer: {
+                        Text("同じWi-Fi上でJPEGとPCMを受け取り、iPhoneの既存の顔・音声解析へ渡します。映像・音声はメモリ内だけで処理し保存しません。対象者プロフィールを用意し、観察を開始してから受信します。変更は次の観察から有効です。")
+                    }
                     Section {
                         // 記録中に変えたときは「いまの記録を閉じて、新しく始めますか？」（v1.11.3〜。1本の記録には1つのカメラ）
                         Picker("カメラ", selection: Binding(get: { cameraLens }, set: { v in
@@ -151,6 +174,9 @@ struct SettingsView: View {
                             }
                             .onChange(of: speakerUnits) { _, _ in if speakerRecord { SpeakerModelStore.shared.preload() } }
                             Text("話者の区別の計算の速さを比べるためのもの。次の記録から使い、記録のヘッダ（speaker_qos・speaker_compute_units）に書きます。初めは utility・cpuAndNeuralEngine")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Toggle("認識の原文を残す（検証用）", isOn: $keepRecognitionOriginal)
+                            Text("初めはオフ。オフのあいだ、家族のメモは家族が確認・修正した文と、入力の時刻・方法だけを残します。オンにすると、音声認識がそのまま出した文も残します（周りの人の声が混じることがあります）。オンにしてから保存したメモにだけ効きます")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     } footer: {

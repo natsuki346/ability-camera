@@ -1,6 +1,7 @@
 import AVFoundation
 import QuartzCore
 import SwiftUI
+import UIKit
 
 enum CareScene: String, CaseIterable, Identifiable {
     case meal = "食事", posture = "姿勢を変える", bath = "入浴・着替え", visitor = "人が来た", other = "その他"
@@ -15,6 +16,15 @@ struct ManualSaveMessage: Equatable {
     let text: String
     let isFailure: Bool
     var eventKind: String? = nil
+}
+
+private struct PendingXiaoFrame: Sendable {
+    let jpeg: Data
+    let analyzer: FaceAnalyzer
+    let trace: FaceAnalyzer.SourceTrace
+    let batchSkipped: Int
+    var pendingReplaced: Int
+    let enqueuedAtUptime: Double
 }
 
 private struct PendingManualSave {
@@ -63,11 +73,18 @@ final class AnalysisModel: ObservableObject {
     @Published var latMs: Double?
     private(set) var latestAnalysisAt: Date?
     @Published var rmsDb: Float?
+    @Published private(set) var eyeOpenLeftNow: Double?
+    @Published private(set) var eyeOpenRightNow: Double?
+    @Published private(set) var eyeBlinkLeftNow: Double?
+    @Published private(set) var eyeBlinkRightNow: Double?
     @Published private(set) var audioLevelHistory = AudioLevelHistory()
     @Published private(set) var speakerCandidateIntervals: [SpeakerCandidateInterval] = []
     @Published private(set) var latestFaceMeasurementAt: CFTimeInterval?
     @Published private(set) var f0MeasurementAt: CFTimeInterval?
     @Published private(set) var audioInputAvailable = false
+    @Published private(set) var xiaoInputStatus = ""
+    @Published private(set) var xiaoPreviewImage: UIImage?
+    @Published private(set) var xiaoModeActive = false
     @Published var f0Hz: Float?
     @Published var meterZ: [Metric: Double] = [:]          // 「いま」の小さいメーター：指標ごとの今の z
     @Published var diffMetrics: [Metric: Bool] = [:]       // 違いとして出ている指標（値は「上」か）
@@ -142,6 +159,25 @@ final class AnalysisModel: ObservableObject {
     let camera = CameraManager()
     private let face = FaceAnalyzer()
     private let audio = AudioAnalyzer()
+    private let xiaoReceiver = XiaoReceiverClient()
+    nonisolated private let xiaoProcessQueue = DispatchQueue(label: "abilitycam.xiao-analysis", qos: .userInitiated)
+    nonisolated private let xiaoFrameLock = NSLock()
+    nonisolated(unsafe) private var pendingXiaoFrame: PendingXiaoFrame?
+    nonisolated(unsafe) private var xiaoFrameWorkerScheduled = false
+    private var xiaoPendingReplacementCount = 0
+    private var xiaoPreviewUpdates = 0
+    private var xiaoBatchSkippedCount = 0
+    // XIAO の音声と顔のコマを撮影時刻で対応付ける（AudioTimeline.swift）。音声の取り込みと対応付けはこのキューで（JPEG の解析は xiaoProcessQueue のまま）
+    nonisolated private let xiaoAVQueue = DispatchQueue(label: "abilitycam.xiao-av", qos: .userInitiated)
+    nonisolated private let xiaoFrameAdmission = XiaoFrameAdmission()
+    nonisolated(unsafe) private var xiaoJoin: XiaoAVJoin<FaceAnalyzer.Result>?          // xiaoAVQueue の上でだけ触る
+    nonisolated(unsafe) private var xiaoJoinTimer: DispatchSourceTimer?                  // 同上。待ちがあるときだけ 100ms ごと
+    nonisolated(unsafe) private var xiaoJoinStats = XiaoJoinStats()                      // 同上
+    nonisolated(unsafe) private var xiaoHandleFrame: ((FaceAnalyzer.Result, AudioAnalyzer.Snapshot) -> @MainActor () -> Void)?
+    // 対応付けたコマの画面・判定（update）を、撮影の順に main で動かす（記録を閉じるときはその場で全部）
+    nonisolated private let xiaoApplyLock = NSLock()
+    nonisolated(unsafe) private var xiaoApplyPending: [@MainActor () -> Void] = []
+    private var activeInputIsXiao = false
     var audioForFamilyNotes: AudioAnalyzer { audio }
     private let logger = SessionLogger()
     private let familyNoteSaveQueue = DispatchQueue(label: "abilitycam.viewer-family-note-save", qos: .userInitiated)
@@ -172,6 +208,7 @@ final class AnalysisModel: ObservableObject {
               faceRegistrationAccumulator == nil,
               PersonStore.shared.people.contains(where: { $0.id == personID }) else { return false }
         let hostNow = CACurrentMediaTime()
+        face.beginScanDiagnostics(cameraCount: camera.frameCounts().delivered)
         faceRegistrationPersonID = personID
         faceRegistrationResult = nil
         faceRegistrationSaveMessage = nil
@@ -200,6 +237,7 @@ final class AnalysisModel: ObservableObject {
         guard let accumulator = faceRegistrationAccumulator, let personID = faceRegistrationPersonID else { return }
         let nowHost = CACurrentMediaTime()
         let result = accumulator.finish(endedAtMs: Self.nowMs(), nowHostTime: nowHost, outcome: outcome)
+        face.endScanDiagnostics(cameraCount: camera.frameCounts().delivered)
         faceRegistrationAccumulator = nil
         faceRegistrationResult = result
         faceRegistrationProgress = FaceRegistrationProgress(elapsedS: result.durationS,
@@ -228,7 +266,10 @@ final class AnalysisModel: ObservableObject {
         guard var accumulator = faceRegistrationAccumulator else { return }
         let hostTime = Double(result.captureMs) / 1000
         accumulator.addResult(faceDetected: result.face, captureHostTime: hostTime)
-        if result.face { accumulator.addFeatures(Self.faceValues(result), captureHostTime: hostTime) }
+        if result.face {
+            accumulator.addFeatures(Self.faceValues(result), captureHostTime: hostTime)
+            accumulator.addLandmarks(result.mesh, imageSize: result.imageSize, captureHostTime: hostTime)
+        }
         faceRegistrationAccumulator = accumulator
     }
 
@@ -292,6 +333,7 @@ final class AnalysisModel: ObservableObject {
     private var stats: [Metric: Welford] = [:]
     private var engine = DiffEngine()                         // いつもとの違い（振り返りレポートと同じ決まり）
     private var lastAudioAtEngine: CFTimeInterval = 0         // 違いの判定に入れた最後の音
+    private var lastAudioSampleStartMsEngine: Int64?          // XIAO：違いの判定に入れた最後の音の区間の始まり（同じ区間を二度入れない）
     private var lastBlinkT = -Double.infinity                 // 最後にまばたき（eyeBlink ≥ 0.3）があった撮影時刻
     private var squintPending: [(t: Double, m: Metric, x: Double)] = []  // 普段に数える前の目を細める・目のまわり（v1.12〜）の値（後ろ 0.2秒にまばたきが無いか待つ）
     private var asymStats: [String: Welford] = [:]
@@ -371,6 +413,7 @@ final class AnalysisModel: ObservableObject {
     private var voiceSavedSec = -1                            // 最後に保存した秒（1秒ごとに保存する）
     private var pitchCoverage = PitchCoverage()
     private var lastAudioAtCoverage: CFTimeInterval = 0
+    private var lastAudioSampleStartMsCoverage: Int64?        // XIAO：f0 が取れた割合に入れた最後の音の区間の始まり
     private var todayShown = false                            // 今日の普段を画面に出して取った（保存した普段で比べながら、うしろで黙って取ったのではない）
     private var faceCount: Int?                               // 映っている顔の数（0.5秒続いたもの）
     private var faceCountPending: (n: Int, tMs: Int64)?
@@ -399,6 +442,182 @@ final class AnalysisModel: ObservableObject {
         audio.onLevel = { [weak self] at, db in
             Task { @MainActor in self?.recordAudioLevel(at: at, rmsDB: db) }
         }
+        xiaoReceiver.onFrame = { [weak self] jpeg, trace, batchSkipped in
+            self?.receiveXiaoFrame(jpeg, trace: trace, batchSkipped: batchSkipped)
+        }
+        xiaoReceiver.onAudio = { [weak self] pcm, epochMs in self?.receiveXiaoAudio(pcm, epochMs: epochMs) }
+        xiaoReceiver.onStatus = { [weak self] status in
+            Task { @MainActor in self?.xiaoInputStatus = status }
+        }
+        xiaoJoin = XiaoAVJoin(timeline: audio.xiaoTimeline)
+    }
+
+    var usingXiaoInput: Bool { UserDefaults.standard.bool(forKey: "xiaoInputEnabled") }
+
+    private func receiveXiaoFrame(_ jpeg: Data, trace: FaceAnalyzer.SourceTrace, batchSkipped: Int) {
+        if recordingFlag.get(), trace.capturedMs < sessionStartMs { return }
+        if running { xiaoBatchSkippedCount += batchSkipped }
+        var frame = PendingXiaoFrame(jpeg: jpeg, analyzer: face, trace: trace, batchSkipped: batchSkipped,
+                                     pendingReplaced: 0, enqueuedAtUptime: CACurrentMediaTime())
+        var replacedSeq: Int?
+        var replacedCapturedMs: Int64?
+        xiaoFrameLock.lock()
+        if let replaced = pendingXiaoFrame {
+            replacedSeq = replaced.trace.seq
+            replacedCapturedMs = replaced.trace.capturedMs
+            frame.pendingReplaced = replaced.pendingReplaced + 1
+        }
+        pendingXiaoFrame = frame
+        let shouldSchedule = !xiaoFrameWorkerScheduled
+        if shouldSchedule { xiaoFrameWorkerScheduled = true }
+        xiaoFrameLock.unlock()
+        if frame.pendingReplaced > 0 {
+            xiaoPendingReplacementCount += 1
+            print("[xiao-frame] device=\(trace.deviceID) stage=queue_replace replaced_seq=\(replacedSeq ?? trace.seq) replaced_captured_ms=\(replacedCapturedMs ?? trace.capturedMs) by_seq=\(trace.seq) replaced_ms=\(Self.nowMs()) replaced_total=\(xiaoPendingReplacementCount)")
+        }
+        guard shouldSchedule else { return }
+        xiaoProcessQueue.async { [weak self] in self?.processNextXiaoFrame() }
+    }
+
+    nonisolated private func processNextXiaoFrame() {
+        xiaoFrameLock.lock()
+        let frame = pendingXiaoFrame
+        pendingXiaoFrame = nil
+        if frame == nil { xiaoFrameWorkerScheduled = false }
+        xiaoFrameLock.unlock()
+        guard let frame else { return }
+
+        let queueWaitMs = Int((CACurrentMediaTime() - frame.enqueuedAtUptime) * 1000)
+        let analysisStartMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let fetchToStartMs = Int((CACurrentMediaTime() * 1000 - frame.trace.phoneReceivedUptimeMs).rounded())
+        let captureToMacMs = frame.trace.macReceivedMs.map { $0 - frame.trace.capturedMs }
+        let captureToMacLabel = captureToMacMs.map { String($0) } ?? "unknown"
+        print("[xiao-frame] device=\(frame.trace.deviceID) stage=analysis_start seq=\(frame.trace.seq) captured_ms=\(frame.trace.capturedMs) phone_received_ms=\(frame.trace.phoneReceivedMs) started_ms=\(analysisStartMs) capture_to_mac_ms=\(captureToMacLabel) fetch_to_start_ms=\(fetchToStartMs) queue_wait_ms=\(queueWaitMs) batch_skipped_n=\(frame.batchSkipped) pending_replaced_n=\(frame.pendingReplaced)")
+        let age = Date().timeIntervalSince1970 - Double(frame.trace.capturedMs) / 1000
+        let uptimeMs = Int(((CACurrentMediaTime() - age) * 1000).rounded())
+        frame.analyzer.processJPEG(frame.jpeg, timestampMs: uptimeMs, sourceTrace: frame.trace)
+        if let image = UIImage(data: frame.jpeg), let cg = image.cgImage {
+            let nativeOrientation = UIImage(cgImage: cg, scale: 1, orientation: .up)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.xiaoPreviewImage = nativeOrientation
+                self.xiaoInputStatus = "XIAO画像を解析中"
+                let publishMs = Int64(Date().timeIntervalSince1970 * 1000)
+                self.xiaoPreviewUpdates += 1
+                let fetchToPreviewMs = Int((CACurrentMediaTime() * 1000 - frame.trace.phoneReceivedUptimeMs).rounded())
+                print("[xiao-frame] device=\(frame.trace.deviceID) stage=preview_updated seq=\(frame.trace.seq) captured_ms=\(frame.trace.capturedMs) updated_ms=\(publishMs) fetch_to_preview_ms=\(fetchToPreviewMs) preview_n=\(self.xiaoPreviewUpdates)")
+            }
+        }
+
+        xiaoFrameLock.lock()
+        let hasMore = pendingXiaoFrame != nil
+        if !hasMore { xiaoFrameWorkerScheduled = false }
+        xiaoFrameLock.unlock()
+        if hasMore { xiaoProcessQueue.async { [weak self] in self?.processNextXiaoFrame() } }
+    }
+
+    private func receiveXiaoAudio(_ pcm: Data, epochMs: Int64) {
+        // Trim any pre-observation samples while retaining the post-start tail of a
+        // chunk that crosses the recording boundary, so initial audio/frame alignment survives.
+        let notBeforeMs: Int64? = recordingFlag.get() ? sessionStartMs : nil
+        let audioAnalyzer = audio
+        // iPhone が受け取って、ここに渡された時刻（XiaoReceiverClient の取得の直後）
+        let phoneReceivedMs = Self.nowMs()
+        xiaoAVQueue.async { [weak self] in
+            guard let self, audioAnalyzer.ingestXiaoPCM16LE(pcm, capturedAtUnixMs: epochMs,
+                                                            notBeforeUnixMs: notBeforeMs) else { return }
+            // 時刻の差はどれも「XIAO の時計 + 起動時の offset」と iPhone の時計の差（時計のずれを含む）
+            let doneMs = Int64(Date().timeIntervalSince1970 * 1000), endMs = epochMs + 1000
+            print("[xiao-audio] stage=ingested captured_ms=\(epochMs) end_ms=\(endMs) phone_received_ms=\(phoneReceivedMs) ingest_done_ms=\(doneMs) wait_from_end_ms=\(doneMs - endMs)")
+            self.drainXiaoJoinOnQueue()
+            Task { @MainActor in self.audioInputAvailable = true; self.hadMicrophoneInput = true }
+        }
+    }
+
+    // MARK: XIAO の音声と顔のコマの対応付け（XiaoAVJoin。xiaoAVQueue の上）
+
+    /// 記録中の XIAO のコマ（MediaPipe の結果）を、音の区間が届くまで待たせる
+    nonisolated private func enqueueXiaoJoin(_ r: FaceAnalyzer.Result, capturedMs: Int64) {
+        self.xiaoFrameAdmission.submitIfOpen { [weak self] in
+            guard let self else { return }
+            self.xiaoAVQueue.async { [weak self] in
+                guard let self, let join = self.xiaoJoin else { return }
+                self.scheduleXiaoApplies(self.handleXiaoJoined(join.enqueue(r, capturedMs: capturedMs)))
+                self.updateXiaoJoinTimer()
+            }
+        }
+    }
+
+    /// xiaoAVQueue の上で呼ぶ：音が届いた・タイマー
+    nonisolated private func drainXiaoJoinOnQueue() {
+        guard let join = xiaoJoin else { return }
+        scheduleXiaoApplies(handleXiaoJoined(join.drain()))
+        updateXiaoJoinTimer()
+    }
+
+    /// 出てきたコマを記録に書き、画面・判定（update）をする関数を順に返す（xiaoAVQueue の上）
+    nonisolated private func handleXiaoJoined(_ outs: [XiaoAVJoin<FaceAnalyzer.Result>.Output]) -> [@MainActor () -> Void] {
+        guard let handle = xiaoHandleFrame else { return [] }
+        return outs.map { o in
+            xiaoJoinStats.add(o.lookup.match, waitedS: o.waitedS)
+            if let trace = o.frame.xiaoTrace {
+                let audioStart = o.lookup.feature.map { String($0.startMs) } ?? "unknown"
+                let waitedMs = Int((o.waitedS * 1000).rounded())
+                print("[xiao-audio] stage=joined device=\(trace.deviceID) seq=\(trace.seq) captured_ms=\(o.capturedMs) match=\(o.lookup.match.rawValue) waited_ms=\(waitedMs) audio_t_ms=\(audioStart)")
+            }
+            return handle(o.frame, AudioAnalyzer.Snapshot.joined(o.lookup))
+        }
+    }
+
+    /// 待ちがあれば 100ms ごとに見る。空なら止める（xiaoAVQueue の上）
+    nonisolated private func updateXiaoJoinTimer() {
+        if xiaoJoin?.isEmpty ?? true {
+            xiaoJoinTimer?.cancel(); xiaoJoinTimer = nil
+            return
+        }
+        guard xiaoJoinTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: xiaoAVQueue)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in self?.drainXiaoJoinOnQueue() }
+        timer.resume()
+        xiaoJoinTimer = timer
+    }
+
+    /// 撮影の順に main で動かす（Task の順番に頼らず、1つの列から取り出す）
+    nonisolated private func scheduleXiaoApplies(_ applies: [@MainActor () -> Void]) {
+        guard !applies.isEmpty else { return }
+        xiaoApplyLock.lock(); xiaoApplyPending += applies; xiaoApplyLock.unlock()
+        Task { @MainActor [weak self] in self?.runXiaoApplies() }
+    }
+
+    private func runXiaoApplies() {
+        xiaoApplyLock.lock(); let applies = xiaoApplyPending; xiaoApplyPending = []; xiaoApplyLock.unlock()
+        for apply in applies { apply() }
+    }
+
+    /// 待ちと音の区間を空にする（次の観察に持ち越さない。xiaoAVQueue の上）
+    nonisolated private func resetXiaoJoinOnQueue() {
+        xiaoJoin?.reset()
+        audio.xiaoTimeline.reset()
+        xiaoJoinTimer?.cancel(); xiaoJoinTimer = nil
+        xiaoJoinStats = XiaoJoinStats()
+    }
+
+    /// 記録を閉じる前：待っていたコマを全部（音声が無ければ audio_late / no_audio で）記録に書き、画面・判定もその場で済ませる。
+    /// 記録の書き込み（logger.write）はここで logger の直列キューに入るので、このあとの finishWithCounts より先に書かれる
+    private func flushXiaoJoin() {
+        xiaoAVQueue.sync {
+            guard let join = xiaoJoin else { return }
+            let outs = join.flush()
+            let applies = handleXiaoJoined(outs)
+            xiaoApplyLock.lock(); xiaoApplyPending += applies; xiaoApplyLock.unlock()
+            let s = xiaoJoinStats
+            if s.total > 0 {
+                print("[xiao-audio] stage=join_end ok=\(s.ok) gap=\(s.gap) late=\(s.late) no_audio=\(s.noAudio) wait_ms_p50=\(s.percentile(50)) wait_ms_p95=\(s.percentile(95)) wait_ms_p99=\(s.percentile(99)) max_wait_ms=\(s.maxWaitMs) flushed=\(outs.count)")
+            }
+            resetXiaoJoinOnQueue()
+        }
+        runXiaoApplies()   // 先に出ていたコマも含めて、撮影の順に
     }
 
     /// 人を選んだ：その人で記録を始める。lens：カメラも変える（v1.11.3〜、設定で記録中に変えたとき）。
@@ -526,7 +745,7 @@ final class AnalysisModel: ObservableObject {
             PersonStore.shared.awaitingPerson = true
             status = "だれを記録するか選んでください"
             // 映り方を始める前に確かめられるよう、カメラだけ先に動かす（v1.11.1〜。記録・送信はしない。記録を始めてもカメラは止めずに使い続ける）
-            startNote = await startCamera() ? nil : status
+            startNote = await startCamera(localPreview: true) ? nil : status
         }
         link.start()
         if !recoveryDone {
@@ -629,13 +848,28 @@ final class AnalysisModel: ObservableObject {
         }
         PersonStore.shared.onSpeakerEnroll = { [weak self] id, consent in self?.startSpeakerEnroll(id, consentBy: consent) ?? false }
         PersonStore.shared.onSpeakerEnrollStop = { [weak self] in self?.stopSpeakerEnroll() }
+        let usingXiao = usingXiaoInput
+        let inputHeader: [String: Any] = usingXiao
+            ? (UserDefaults.standard.bool(forKey: "xiaoDirect") ? ["input_source": "xiao_http_direct_v0"] : ["input_source": "xiao_http_v0", "xiao_receiver_host": UserDefaults.standard.string(forKey: "xiaoReceiverHost") ?? ""])
+            : ["input_source": "iphone_camera_microphone"]
         do {
             try logger.start(camera: camera.lens, personId: PersonStore.shared.selectedID, mirrored: camera.analysisMirrored,
-                             extra: speakerHeader().merging(markDetailsHeader()) { a, _ in a })
+                             extra: speakerHeader()
+                                .merging(markDetailsHeader(), uniquingKeysWith: { a, _ in a })
+                                .merging(inputHeader, uniquingKeysWith: { a, _ in a }))
         } catch {
             status = "記録を始められませんでした: \(error.localizedDescription)"
             return
         }
+        if usingXiao {
+            xiaoPendingReplacementCount = 0
+            xiaoPreviewUpdates = 0
+            xiaoBatchSkippedCount = 0
+            print("[xiao-trial] stage=start_ms value=\(Self.nowMs()) queue_replace_timestamps=1")
+        }
+        // 前の観察の音の区間・待っていたコマを持ち越さない（記録するコマは、このあと recordingFlag を立ててから入る）
+        xiaoAVQueue.sync { resetXiaoJoinOnQueue() }
+        if usingXiao { xiaoFrameAdmission.open() } else { xiaoFrameAdmission.close() }
         recordingFlag.set(true)   // ここからのコマを記録・判定する
         previewFace = nil
         // 端末の熱の状態（v1.18〜）：始めたときと、変わるたびに記録に書く
@@ -645,7 +879,8 @@ final class AnalysisModel: ObservableObject {
             }
         }
         var note = ""
-        micOn = await AVAudioApplication.requestRecordPermission()
+        micOn = usingXiao ? false : await AVAudioApplication.requestRecordPermission()
+        if usingXiao { note = "（Mac経由でXIAOの入力を待っています）" }
         if micOn {
             do {
                 try audio.start()
@@ -654,7 +889,7 @@ final class AnalysisModel: ObservableObject {
                 e.audio = audio.sessionSummary
                 logger.write(e)
             } catch { micOn = false; note = "（マイクを使えませんでした。声は記録していません）" }
-        } else {
+        } else if !usingXiao {
             note = "（マイクの許可がないため、声は記録していません）"
         }
         audioInputAvailable = micOn
@@ -720,8 +955,18 @@ final class AnalysisModel: ObservableObject {
 
     /// ファイルを閉じて、要約を sessions.jsonl に足す
     private func finalizeSession(endReason: String) {
+        // MediaPipe結果の受付を先に閉じる。close と同時に到着した結果は
+        // admission lock で振り分け、受理済みの enqueue は xiaoAVQueue の barrier より前に並ぶ。
+        xiaoFrameAdmission.close()
+        recordingFlag.set(false)
+        // XIAO：音声を待っていたコマを、判定（interruptVoiceOn など）とファイルを閉じる前に書く。
+        // stopCamera のあとに呼ばれることがある（activeInputIsXiao が false でも、待ちがあれば出す）
+        flushXiaoJoin()
         cancelCues()   // 試すモードの途中なら、やめる（v1.18〜）
         if running {
+            if activeInputIsXiao {
+                print("[xiao-trial] stage=end_ms value=\(Self.nowMs()) batch_skipped=\(xiaoBatchSkippedCount) preview_updates=\(xiaoPreviewUpdates) queue_replaced=\(xiaoPendingReplacementCount)")
+            }
             engine.interruptVoiceOn(endReason: .recordingEnded)
             if engine.processedT.isFinite {
                 updateDifferences(latestT: engine.processedT, faceReadable: faceReadable)
@@ -733,7 +978,6 @@ final class AnalysisModel: ObservableObject {
             saveVoicePartial()   // 途中まで集めた声の普段は、次のセッションで続きから（v1.7〜）
             voiceCarry = nil; voiceCarryOwner = nil
             running = false
-            recordingFlag.set(false)
             markDetailPrompt = nil; markCombos = [:]
             video.configure(enabled: false, interval: VideoSender.fastest)   // 記録していない間は映像を送らない（v1.11.1〜。カメラは動いたままのことがある）
             videoSending = false
@@ -796,11 +1040,15 @@ final class AnalysisModel: ObservableObject {
         }
     }
 
-    private func startCamera() async -> Bool {
-        if cameraActive { return true }
-        guard await AVCaptureDevice.requestAccess(for: .video) else {
-            status = "カメラの許可がありません（設定アプリから許可してください）"
-            return false
+    private func startCamera(localPreview: Bool = false) async -> Bool {
+        let useXiao = !localPreview && usingXiaoInput
+        if cameraActive && activeInputIsXiao == useXiao { return true }
+        if cameraActive { stopCamera() }
+        if !useXiao {
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                status = "カメラの許可がありません（設定アプリから許可してください）"
+                return false
+            }
         }
         // 解析に渡す映像の向き・鏡（v1.6.1〜）：鏡なら記録の値を直す。横長の映像が届いたら回転を決め直す
         // コマが来なくなる理由（v1.19〜）：回転の組み直し・カメラの割り込み
@@ -809,7 +1057,11 @@ final class AnalysisModel: ObservableObject {
         face.onImageSize = { [weak camera] s in camera?.checkPortrait(s) }
         do {
             try face.load()
-            lensInUse = try camera.configureIfNeeded(lens: CameraLens.selected)
+            if useXiao {
+                lensInUse = nil
+            } else {
+                lensInUse = try camera.configureIfNeeded(lens: CameraLens.selected)
+            }
         } catch {
             status = "カメラを使えませんでした: \(error.localizedDescription)"
             return false
@@ -817,17 +1069,9 @@ final class AnalysisModel: ObservableObject {
 
         let face = self.face, audio = self.audio, logger = self.logger, voiceBox = self.voiceBox
         let recordingFlag = self.recordingFlag
-        face.onResult = { [weak self] r in
-            // 記録を始める前（だれを記録しますか）：顔が映っているかだけを見る。記録・声の判定・見る側には流さない（v1.11.1〜）
-            guard recordingFlag.get() else {
-                let found = r.face
-                Task { @MainActor in
-                    self?.previewFrame(face: found)
-                    self?.recordFaceRegistrationResult(r)
-                }
-                return
-            }
-            let a = audio.current
+        // 1コマを記録に書き、画面・判定（update）をする関数を返す。a：そのコマの音（iPhone のマイクは audio.current、
+        // XIAO は撮影時刻で対応付けた区間）。XIAO のコマは xiaoAVQueue、iPhone のカメラのコマは MediaPipe のスレッドで呼ぶ
+        let handleFrame: (FaceAnalyzer.Result, AudioAnalyzer.Snapshot) -> @MainActor () -> Void = { [weak self] r, a in
             // 撮影時刻（端末の起動からの時計）を、epoch ms に直す
             let ageSec = CACurrentMediaTime() - Double(r.captureMs) / 1000
             let tMs = Int64((Date().timeIntervalSince1970 - ageSec) * 1000)
@@ -848,22 +1092,65 @@ final class AnalysisModel: ObservableObject {
                                     rollDeg: r.pose.map { round1($0.roll) },
                                     faceCx: r.box.map { round4($0.cx) }, faceCy: r.box.map { round4($0.cy) },
                                     faceW: r.box.map { round4($0.w) }, voiceSelf: Nullable(voiceSelf))
-            frame.audioAvailable = a.at > 0
+            frame.audioAvailable = a.isAvailable   // 対応する音の区間があった（XIAO は audio_match == ok）
+            if let match = a.match {   // XIAO：音の区間との対応（v0）
+                frame.audioMatch = match.rawValue
+                if match == .ok, let s = a.sampleStartMs, let captured = r.xiaoTrace?.capturedMs {
+                    frame.audioTMs = s
+                    frame.audioDtMs = Int(captured - s)
+                }
+            }
             if voiceSelf != nil {
                 frame.voiceSelfReason = dec.reason?.rawValue
                 frame.voiceCorr = r2(dec.corr); frame.voiceCorrOther = r2(dec.corrOther); frame.voiceMatch = dec.match?.rawValue
             }
             frame.otherJawOpen = r.otherJaw
             frame.geo = r.geo; frame.geoPts = r.geoPts   // 顔の点の距離（v1.15〜）
+            if let trace = r.xiaoTrace {
+                frame.xiaoDeviceId = trace.deviceID
+                frame.xiaoSeq = trace.seq
+                frame.xiaoCapturedMs = trace.capturedMs
+                frame.xiaoMacReceivedMs = trace.macReceivedMs
+                frame.xiaoPhoneReceivedMs = trace.phoneReceivedMs
+                frame.xiaoAnalysisStartedMs = r.analysisStartedMs
+                frame.xiaoAnalysisCompletedMs = r.analysisCompletedMs
+                frame.xiaoFetchToAnalysisMs = r.fetchToAnalysisMs
+            }
             // ファイルが開いていないとき・記録の開始より前のコマは書かれない
             logger.write(frame, notBefore: tMs)
             let reason = dec.reason
-            Task { @MainActor in self?.update(r, audio: a, tMs: tMs, voiceSelf: voiceSelf, voiceFaceValid: voiceFaceValid, voiceReason: reason) }
+            return { @MainActor in self?.update(r, audio: a, tMs: tMs, voiceSelf: voiceSelf, voiceFaceValid: voiceFaceValid, voiceReason: reason) }
+        }
+        xiaoHandleFrame = handleFrame
+        face.onResult = { [weak self] r in
+            // 記録を始める前（だれを記録しますか）：顔が映っているかだけを見る。記録・声の判定・見る側には流さない（v1.11.1〜）
+            guard recordingFlag.get() else {
+                let found = r.face
+                Task { @MainActor in
+                    self?.previewFrame(face: found)
+                    self?.recordFaceRegistrationResult(r)
+                }
+                return
+            }
+            if let trace = r.xiaoTrace, let startMs = self?.sessionStartMs, trace.capturedMs < startMs { return }
+            if let trace = r.xiaoTrace, let completedMs = r.analysisCompletedMs {
+                let startedMs = r.analysisStartedMs ?? completedMs
+                let fetchToAnalysisLabel = r.fetchToAnalysisMs.map { String($0) } ?? "unknown"
+                print("[xiao-frame] device=\(trace.deviceID) stage=analysis_done seq=\(trace.seq) captured_ms=\(trace.capturedMs) started_ms=\(startedMs) completed_ms=\(completedMs) fetch_to_analysis_ms=\(fetchToAnalysisLabel)")
+            }
+            // XIAO：音の区間が届くまで待ってから記録・判定する（JPEG の解析・プレビューは待たない）
+            if let trace = r.xiaoTrace {
+                self?.enqueueXiaoJoin(r, capturedMs: trace.capturedMs)
+                return
+            }
+            let apply = handleFrame(r, audio.current)
+            Task { @MainActor in apply() }
         }
         audio.onBlocks = { [weak logger] t, step, db in logger?.write(AudioRecord(tMs: t, blockMs: step, rmsDb: db), notBefore: t) }
         let video = self.video, link = self.link
         video.onJPEG = { [weak link] d in link?.sendVideo(d) }
         camera.onFrame = { [weak face, weak video] sb, analysisMirrored in
+            guard !useXiao else { return }
             face?.process(sb, analysisMirrored: analysisMirrored)
             video?.offer(sb)
         }
@@ -879,9 +1166,20 @@ final class AnalysisModel: ObservableObject {
         }
 
         resetLive()
-        camera.start()
+        activeInputIsXiao = useXiao
+        if useXiao {
+            cameraActive = true
+            xiaoModeActive = true
+            cameraInterruptionReason = nil
+            xiaoReceiver.start(host: UserDefaults.standard.string(forKey: "xiaoReceiverHost") ?? "")
+        } else {
+            xiaoReceiver.stop()
+            xiaoPreviewImage = nil
+            xiaoModeActive = false
+            camera.start()
+            cameraActive = true
+        }
         cameraInterruptionReason = nil
-        cameraActive = true
         return true
     }
 
@@ -897,10 +1195,16 @@ final class AnalysisModel: ObservableObject {
     private func stopCamera() {
         guard cameraActive else { return }
         if faceRegistrationAccumulator != nil { finishFaceRegistrationScan(outcome: .interrupted) }
+        xiaoReceiver.stop()
         camera.stop()
         cameraActive = false
+        activeInputIsXiao = false
+        xiaoModeActive = false
+        xiaoPreviewImage = nil
         previewFace = nil; lastPreviewFaceHost = -.infinity
         mesh = nil; faceShape = nil; faceReadable = true
+        // XIAO：記録中なら、待っていたコマはこのあとの finalizeSession で書く（ここでは捨てない）。記録していなければ空にする
+        if !running { xiaoAVQueue.async { [weak self] in self?.resetXiaoJoinOnQueue() } }
     }
 
     /// 画面の数字・網目・顔の絵・グラフを、今から数え直す
@@ -917,7 +1221,7 @@ final class AnalysisModel: ObservableObject {
         mesh = nil; meshLagMs = nil
         faceShape = nil; shapeSmooth = [:]; lastShapeT = -.infinity
         startHost = CACurrentMediaTime()
-        lastAudioAtEngine = 0; recentFace = []
+        lastAudioAtEngine = 0; lastAudioSampleStartMsEngine = nil; recentFace = []
         lastBlinkT = -.infinity; squintPending = []
         faceReadable = true
         faceCount = nil; faceCountPending = nil; facesCheck = nil; analyzedRatio = nil
@@ -1968,7 +2272,12 @@ final class AnalysisModel: ObservableObject {
     }
 
     private func applyDefaultFace(_ baseline: DefaultFaceBaseline, now: Int64) {
-        let metrics = baseline.features.filter { Metric(rawValue: $0.key).map { $0.isFace && !$0.isGeometry } ?? false }
+        let metrics = baseline.features.filter {
+            guard let metric = Metric(rawValue: $0.key), metric.isFace else { return false }
+            // The registered face profile is also the persistence slot for explicitly
+            // retaken bilateral eye opening geometry (saved only for matching versions).
+            return !metric.isGeometry || Metric.sideEyeOpenings.contains(metric)
+        }
         var loaded = EventRecord(tMs: now, kind: "default_baseline_loaded", value: .text("profile.default_face_baseline"))
         loaded.personId = PersonStore.shared.selectedID; loaded.baselineID = baseline.id
         loaded.baseline = "profile.default_face_baseline"; loaded.camera = (lensInUse ?? camera.lens).rawValue
@@ -2289,10 +2598,17 @@ final class AnalysisModel: ObservableObject {
         watchGap(tMs: tMs)   // コマが来なかった間（v1.19〜）
         latestAnalysisAt = Date()
         latestFaceMeasurementAt = Double(r.captureMs) / 1000
+        eyeOpenLeftNow = r.face ? r.geo?["eye_open_left"] : nil
+        eyeOpenRightNow = r.face ? r.geo?["eye_open_right"] : nil
+        eyeBlinkLeftNow = r.face ? r.blendshapes["eyeBlinkLeft"].map { Double($0) } : nil
+        eyeBlinkRightNow = r.face ? r.blendshapes["eyeBlinkRight"].map { Double($0) } : nil
         collectVoice(tMs: tMs, voiceSelf: voiceSelf, faceValid: r.face && voiceFaceValid, reason: voiceReason, audio: a)
         speakerGateFrame(tMs: tMs, voiceSelf: voiceSelf, reason: voiceReason?.rawValue)
-        if a.at > lastAudioAtCoverage, let db = a.rmsDb {   // 音の塊ごとに1回
+        // 音の塊ごとに1回（XIAO は区間の始まりで見る。対応付けた区間の at は過去の時刻なので at では比べない）
+        let newCoverageAudio = a.sampleStartMs.map { $0 > (lastAudioSampleStartMsCoverage ?? .min) } ?? (a.at > lastAudioAtCoverage)
+        if newCoverageAudio, let db = a.rmsDb {
             lastAudioAtCoverage = a.at
+            if let s = a.sampleStartMs { lastAudioSampleStartMsCoverage = s }
             pitchCoverage.add(t: a.at, db: db, f0: a.f0Hz != nil)
         }
         let tNow = Double(tMs) / 1000
@@ -2364,13 +2680,16 @@ final class AnalysisModel: ObservableObject {
             }
         }
         var engineVoice: [Metric: Double] = [:]
-        if a.at > lastAudioAtEngine {   // 同じ音の結果を二度入れない
+        // 同じ音の結果を二度入れない（XIAO は区間の始まりで見る）
+        let newEngineAudio = a.sampleStartMs.map { $0 > (lastAudioSampleStartMsEngine ?? .min) } ?? (a.at > lastAudioAtEngine)
+        if newEngineAudio {
             lastAudioAtEngine = a.at
+            if let s = a.sampleStartMs { lastAudioSampleStartMsEngine = s }
             if let db = a.rmsDb { engineVoice[.rmsDb] = Double(db) }
             if let f0 = a.f0Hz { engineVoice[.f0Hz] = Double(f0) }
         }
         let input = DiffInput(t: epochT, face: r.face, yaw: r.pose?.yaw, faceValues: Self.faceValues(r), blink: blink,
-                              voice: engineVoice, voiceSelf: voiceSelf, voiceAvailable: a.at > 0)
+                              voice: engineVoice, voiceSelf: voiceSelf, voiceAvailable: a.isAvailable)
         engine.add(input)
         cueInput(input)   // 試すモードの間（v1.20〜）
         writeCoChanges()
@@ -2769,8 +3088,10 @@ extension AnalysisModel {
                 self.cueCues.append(Cue(kind: st.kind, start: Double(start) / 1000, end: Double(end) / 1000))
             }
             self.logger.write(EventRecord(tMs: Self.nowMs(), kind: "cue_run", value: .text("end")))
-            // 最後の指示のあと graceS 秒の入力も使う（指示の終わりから2秒後までに始まったものも数える）
-            try? await Task.sleep(for: .seconds(CueReport.graceS + 0.5))
+            // 最後の指示のあと graceS 秒の入力も使う（指示の終わりから2秒後までに始まったものも数える）。
+            // XIAO はコマが音声を待ってから入るので（最大 maxWaitS）、その分も待つ
+            let joinWaitS = self.activeInputIsXiao ? XiaoAVJoin<FaceAnalyzer.Result>.defaultMaxWaitS : 0
+            try? await Task.sleep(for: .seconds(CueReport.graceS + 0.5 + joinWaitS))
             guard !Task.isCancelled else { return }
             await self.finishCues()
         }

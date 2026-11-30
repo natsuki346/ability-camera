@@ -66,7 +66,7 @@ struct SavedVoice: Codable, Equatable {
 /// Camera is provenance metadata, never a selection key.
 struct DefaultFaceBaseline: Codable, Equatable, Identifiable {
     let id: String
-    let features: [String: BaselineRecord.Stat]
+    var features: [String: BaselineRecord.Stat]
     let coordinateVersion: Int
     let orientationVersion: Int
     let capturedAtMs: Int64
@@ -92,7 +92,7 @@ struct DefaultFaceBaseline: Codable, Equatable, Identifiable {
     }
 }
 
-/// 人：名前だけ。この端末の中にだけ保存し、外には送らない（見る側にも、記録にも名前は書かない。記録には id だけ）
+/// 人のプロフィール。この端末の中にだけ保存し、外には送らない（見る側にも、記録にも名前は書かない。記録には id だけ）
 /// 保存した普段はカメラ（広角・超広角・前面）ごとに1つずつ、声の普段はカメラに関係なく1つ（v1.6.1〜）
 struct Person: Codable, Identifiable, Equatable {
     let id: String                               // ランダムな id
@@ -105,6 +105,7 @@ struct Person: Codable, Identifiable, Equatable {
     var speaker: SpeakerEnrollment?              // 声の登録（話者の区別、v1.10〜）。声の特徴の数値と、だれが同意したか。この端末の中だけ（バックアップにも入れない）
     var speakerPartial: SpeakerEnrollPartial?    // 途中まで集めた声の登録（14日で捨てる）
     var faceScans: [FaceRegistrationScan] = []   // 初期顔スキャンの集計特徴量・取得品質。顔認証には使わない
+    var faceModel: RegisteredFaceModel?          // 初期顔スキャン由来の輪郭・部位座標のみ。画像は保持しない
     var markDetails: MarkDetails?                // 家族の印の詳しい中身の選択肢（v1.13〜。nil なら初めの選択肢）
     var calibration: PersonCalibration?          // その人の動く幅（v1.18〜、試すモードの「いちばん強く・大きく」から）
 
@@ -140,7 +141,7 @@ struct Person: Codable, Identifiable, Equatable {
     init(id: String, name: String) { self.id = id; self.name = name }
 
     enum CodingKeys: String, CodingKey { case id, name, savedByCamera = "saved_by_camera", defaultFaceBaseline = "default_face_baseline", voice, saved, voicePartial = "voice_partial", voiceRetakePending = "voice_retake_pending"
-        case speaker, speakerPartial = "speaker_partial", faceScans = "face_scans", markDetails = "mark_details", calibration }
+        case speaker, speakerPartial = "speaker_partial", faceScans = "face_scans", faceModel = "face_model", markDetails = "mark_details", calibration }
 
     /// v1.6 までの persons.json（saved が1つ）は、そのカメラの普段として移す。声の普段は人ごとに移す
     init(from decoder: Decoder) throws {
@@ -155,6 +156,7 @@ struct Person: Codable, Identifiable, Equatable {
         speaker = try c.decodeIfPresent(SpeakerEnrollment.self, forKey: .speaker)
         speakerPartial = try c.decodeIfPresent(SpeakerEnrollPartial.self, forKey: .speakerPartial)
         faceScans = try c.decodeIfPresent([FaceRegistrationScan].self, forKey: .faceScans) ?? []
+        faceModel = try c.decodeIfPresent(RegisteredFaceModel.self, forKey: .faceModel)
         markDetails = try c.decodeIfPresent(MarkDetails.self, forKey: .markDetails)
         calibration = try c.decodeIfPresent(PersonCalibration.self, forKey: .calibration)
         if var old = try c.decodeIfPresent(SavedBaseline.self, forKey: .saved) {
@@ -176,6 +178,7 @@ struct Person: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(speaker, forKey: .speaker)
         try c.encodeIfPresent(speakerPartial, forKey: .speakerPartial)
         try c.encodeIfPresent(faceScans.isEmpty ? nil : faceScans, forKey: .faceScans)
+        try c.encodeIfPresent(faceModel, forKey: .faceModel)
         try c.encodeIfPresent(markDetails, forKey: .markDetails)
         try c.encodeIfPresent(calibration, forKey: .calibration)
     }
@@ -359,10 +362,10 @@ final class PersonStore: ObservableObject {
     func registerDefaultFaceBaseline(_ id: String, scan: FaceRegistrationScan,
                                      completion: @escaping @MainActor (Bool, String?) -> Void) {
         guard scan.outcome == .completed, scan.detectionRatio.map({ $0 >= 0.6 }) == true else {
-            completion(false, "顔の取得が十分でないため、デフォルト基準線を登録できません"); return
+            completion(false, "顔が十分に映っていなかったため、顔の普段を登録できません"); return
         }
         let baseline = DefaultFaceBaseline(scan: scan)
-        guard baseline.isCompatible else { completion(false, "特徴量または座標・向きの互換性を確認できません"); return }
+        guard baseline.isCompatible else { completion(false, "表情の数値か、点の座標・向きの形が今のアプリと合わないため、使えません"); return }
         guard let i = people.firstIndex(where: { $0.id == id }) else { completion(false, "対象者プロフィールが見つかりません"); return }
         let previous = people[i].defaultFaceBaseline
         people[i].defaultFaceBaseline = baseline
@@ -383,25 +386,31 @@ final class PersonStore: ObservableObject {
         let baseline: DefaultFaceBaseline?
         let baselineFailure: String?
         if scan.outcome != .completed {
-            baseline = nil; baselineFailure = "スキャンが完了していないため、基準線は登録しませんでした"
+            baseline = nil; baselineFailure = "スキャンが終わっていないため、顔の普段は登録しませんでした"
         } else if scan.detectionRatio.map({ $0 >= 0.6 }) != true {
-            baseline = nil; baselineFailure = "顔の取得が十分でないため、デフォルト基準線を登録できません"
+            baseline = nil; baselineFailure = "顔が十分に映っていなかったため、顔の普段を登録できません"
         } else {
             let candidate = DefaultFaceBaseline(scan: scan)
             if candidate.isCompatible { baseline = candidate; baselineFailure = nil }
-            else { baseline = nil; baselineFailure = "特徴量または座標・向きの互換性を確認できません" }
+            else { baseline = nil; baselineFailure = "表情の数値か、点の座標・向きの形が今のアプリと合わないため、使えません" }
         }
 
         let previousScans = people[i].faceScans
         let previousBaseline = people[i].defaultFaceBaseline
-        people[i].faceScans = FaceRegistrationHistory.upserting(scan, into: previousScans)
+        let previousFaceModel = people[i].faceModel
+        let storedScan = scan.withoutFaceModel()
+        people[i].faceScans = FaceRegistrationHistory.upserting(storedScan, into: previousScans)
         if let baseline { people[i].defaultFaceBaseline = baseline }
+        if baseline != nil, let model = scan.faceModel, model.isUsable {
+            people[i].faceModel = model
+        }
         save { [weak self] saved, reason in
             guard let self else { completion(false, reason ?? "プロフィールストアを利用できません"); return }
             guard saved else {
                 if let index = self.people.firstIndex(where: { $0.id == id }) {
                     self.people[index].faceScans = previousScans
                     self.people[index].defaultFaceBaseline = previousBaseline
+                    self.people[index].faceModel = previousFaceModel
                 }
                 completion(false, "プロフィールを保存できませんでした：\(reason ?? "理由不明")")
                 return
@@ -452,6 +461,25 @@ final class PersonStore: ObservableObject {
         var b = b
         b?.voice = nil   // 声の普段は人ごとに別に持つ
         people[i].savedByCamera[camera] = b
+        // The setup-scan baseline takes precedence at session start. Carry the explicitly
+        // retaken bilateral eye geometry into it, or a successful save would be hidden next time.
+        if var faceBaseline = people[i].defaultFaceBaseline, let b,
+           faceBaseline.sourceCamera == camera, b.camera == camera,
+           b.faceDirectionVersion == faceBaseline.coordinateVersion,
+           b.cameraOrientationVersion == faceBaseline.orientationVersion {
+            var features = faceBaseline.features
+            var added = false
+            for metric in Metric.sideEyeOpenings {
+                guard let stat = b.metrics[metric.rawValue], !stat.insufficient,
+                      stat.mean != nil, stat.std != nil else { continue }
+                features[metric.rawValue] = stat
+                added = true
+            }
+            if added {
+                faceBaseline.features = features
+                people[i].defaultFaceBaseline = faceBaseline
+            }
+        }
         save()
     }
 
@@ -591,8 +619,8 @@ struct PersonEditView: View {
             if let c = collect { Text(Self.collectNote(c)).font(.caption).foregroundStyle(.secondary) }
             if let n = speakerNote { Text(n).font(.caption).foregroundStyle(.secondary) }
             if !speakerRecord { Text("設定の「話者の区別を記録する」がオフのあいだは、集めず、記録にも書きません").font(.caption).foregroundStyle(.secondary) }
-        } header: { Text("\(roleLabel)の声の登録（候補表示用）") } footer: {
-            Text("対象者を確認してから、記録中に登録を開始し、止める操作で終了します。声が\(target)秒たまると登録します。録音は保存せず、特徴量はこの端末内に置きます。類似度による候補であり、識別精度や本人確認・認証は実証されていません")
+        } header: { Text("\(roleLabel)の声の登録（だれの声に近いかの参考用）") } footer: {
+            Text("対象者を確認してから、記録中に登録を開始し、止める操作で終了します。声が\(target)秒たまると登録します。録音は保存せず、声の特徴の数値はこの端末の中だけに置きます。似ている度合いから、だれの声に近いかを参考として出すだけで、正しさは確かめていません。本人確認・認証には使いません")
         }
     }
 
@@ -665,7 +693,7 @@ struct PersonEditView: View {
                     }
                 }
             } header: { Text("保存した表情の普段（カメラごと）") } footer: {
-                Text("同じ本人の保存基準は、左右の正規化版と画像向きの版が一致する場合に別カメラでも使います。撮影条件の差は残るため、別カメラ基準の比較として表示します。版情報のない旧基準は元のカメラだけで使い、各カメラの基準は別々に保持します")
+                Text("同じ人の保存した普段は、左右の向きの直し方と画像の向きの版が同じなら、別のカメラでも使います。撮り方の違いは残るので、別のカメラの普段と比べていることを表示します。版の情報が無い古い普段は元のカメラだけで使い、カメラごとの普段は別々に持ちます")
             }
             Section {
                 if let v = p?.voice {
@@ -695,11 +723,8 @@ struct PersonEditView: View {
                 Text("「取り直す」と、記録中でこの人を選んでいればその場で、そうでなければ次に記録を始めたときから声の普段を集め直します。本人の声が10秒たまって保存し直すまで、今の声の普段は残します（途中で閉じたら今の声の普段のまま）")
             }
             recordSection(p)
-            Section {
-                NavigationLink("家族の印の詳しい中身") { MarkDetailsEditor(id: id) }
-            } footer: {
-                Text("家族の印（快・不快）を押したあとに出す選択肢です。家族の言葉としてそのまま記録します。アプリが状態として判定したり、画面に状態として出したりはしません")
-            }
+            // 「家族の印の詳しい中身」の設定は外した（2026-11-21。印のボタンが無くなったため）。
+            // 前の記録の詳しい中身（mark の detail）と persons.json の mark_details は、今まで通り読む
             speakerSection(p)
             Section {
                 if store.inSession && store.selectedID == id {
@@ -734,53 +759,5 @@ struct PersonEditView: View {
         } message: {
             Text("記録のファイルは消えません")
         }
-    }
-}
-
-/// 設定の人ごとの画面の「家族の印の詳しい中身」（v1.13〜）：快・不快それぞれの選択肢を足す・消す・並べ替える
-struct MarkDetailsEditor: View {
-    let id: String
-    @ObservedObject var store = PersonStore.shared
-    @State private var newPleasant = ""
-    @State private var newUnpleasant = ""
-
-    private var details: MarkDetails { store.people.first { $0.id == id }?.markOptions ?? .initial }
-
-    var body: some View {
-        List {
-            section(.unpleasant, items: details.unpleasant, text: $newUnpleasant)
-            section(.pleasant, items: details.pleasant, text: $newPleasant)
-            Section {
-                Button("初めの選択肢に戻す") { store.setMarkDetails(id, .initial) }
-            } footer: {
-                Text("家族の印を押したあと、数秒だけ選択肢を出します。選ばなければ、印だけを記録します。選んだ言葉は、家族の言葉としてそのまま記録に書きます（アプリが状態として判定・表示には使いません）。「分からない」には出しません。あとから、これまでの記録や Mac で付けたり変えたりできます")
-            }
-        }
-        .navigationTitle("家族の印の詳しい中身")
-        .toolbar { EditButton() }
-    }
-
-    private func section(_ m: Mark, items: [String], text: Binding<String>) -> some View {
-        Section(m.rawValue) {
-            ForEach(items, id: \.self) { Text($0) }
-                .onDelete { idx in update(m) { $0.remove(atOffsets: idx) } }
-                .onMove { from, to in update(m) { $0.move(fromOffsets: from, toOffset: to) } }
-            HStack {
-                TextField("選択肢を足す", text: text)
-                Button("足す") {
-                    let v = text.wrappedValue.trimmingCharacters(in: .whitespaces)
-                    text.wrappedValue = ""
-                    guard !v.isEmpty else { return }
-                    update(m) { if !$0.contains(v) { $0.append(v) } }
-                }
-                .disabled(text.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-        }
-    }
-
-    private func update(_ m: Mark, _ change: (inout [String]) -> Void) {
-        var d = details
-        if m == .pleasant { change(&d.pleasant) } else { change(&d.unpleasant) }
-        store.setMarkDetails(id, d)
     }
 }

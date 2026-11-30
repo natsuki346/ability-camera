@@ -61,7 +61,7 @@ struct CaregiverProfile: Codable, Equatable, Identifiable {
 
     var voiceStatus: String {
         if voiceRegistrationAttempts.last?.outcome == .collecting { return "声を取得中" }
-        if speaker?.model == SpeakerCriteria.model { return "声の登録済み・候補用" }
+        if speaker?.model == SpeakerCriteria.model { return "声の登録済み（だれの声に近いかの参考用）" }
         if let partial = speakerPartial, partial.model == SpeakerCriteria.model {
             return "声の登録途中（\(Int(partial.validS))秒）"
         }
